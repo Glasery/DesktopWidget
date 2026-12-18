@@ -457,7 +457,7 @@ class Curtain(QWidget):
         self.back = None  # ширина, к которой вернёт вторая кнопка
         self.pull = self.target = self.over = self.down = None
         self.frosted = self.light = False
-        self.locked = False  # замок закрыт: шторку нельзя ни убрать, ни изменить
+        self.locked = False  # замок закрыт: шторку не убрать и не изменить, виджет не сдвинуть
         self.f_icon = Widget._font(11, family="Segoe MDL2 Assets")
         # Не чаще раза за кадр; обычный таймер грубый и пропускал бы каждый четвёртый
         self.frame = QTimer(self, singleShot=True, interval=12, timerType=Qt.PreciseTimer)
@@ -1358,7 +1358,8 @@ class Widget(QWidget):
             self.drag_volume(e.position().x())
             return
         self.press_at, self.moved = e.globalPosition().toPoint(), False
-        self.grip = self.press_at - self.pos()
+        if not self.curtain.held():  # под замком виджет не сдвинуть
+            self.grip = self.press_at - self.pos()
 
     def mouseMoveEvent(self, e):
         if self.pressed == "volume":
