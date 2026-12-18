@@ -1,0 +1,79 @@
+"""Запоминает, сколько обычно ест каждая программа, и замечает необычное.
+
+Уровни: 0 - обычно, 1 - жёлтый (много или нетипично), 2 - красный (очень много).
+"""
+import json
+import math
+import time
+
+import winstat
+
+FAST = 20             # с: короткие всплески не считаем
+CPU_NORM = 3600       # с: за сколько привыкает к новой нагрузке на процессор
+MEM_NORM = 6 * 3600   # с: то же для памяти
+LEARN = 600           # с: пока программу видели меньше, «нетипично» не говорим
+ONE_CORE = max(5.0, 95 / winstat.CPU_COUNT)  # % ЦП: занято целое ядро
+CPU_HEAVY, CPU_EXTREME = 25, 50              # % всего процессора
+MEM_HEAVY, MEM_EXTREME = .25, .40            # доля всей памяти
+FORGET = 30 * 86400
+
+
+def _pct(x):
+    return f"{x:.1f}%".replace(".", ",")
+
+
+def _gb(x):
+    return f"{x / 2**30:.1f} ГБ".replace(".", ",")
+
+
+class Norms:
+    def __init__(self, path):
+        self.path, self.fast, self.saved = path, {}, time.time()
+        try:  # имя: [обычный ЦП %, обычная память, сколько секунд видели, когда видели]
+            self.db = {k: list(map(float, v))
+                       for k, v in json.loads(path.read_text("utf-8")).items() if len(v) == 4}
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.db = {}
+
+    def update(self, dt, cpu, mem, ram):
+        """cpu: {имя: % ЦП}, mem: {имя: байты}. Возвращает два словаря {имя: (уровень, почему)}."""
+        now, dt = time.time(), min(max(dt, .1), 60)
+        k = 1 - math.exp(-dt / FAST)
+        fast, cpu_flags, mem_flags = {}, {}, {}
+        for name, c in cpu.items():
+            m = mem[name]
+            f = self.fast.get(name, 0.0)
+            f = fast[name] = f + k * (c - f)
+            r = self.db.setdefault(name, [c, float(m), 0.0, now])
+            learned = r[2] >= LEARN
+
+            if f >= CPU_HEAVY:
+                cpu_flags[name] = (2 if f >= CPU_EXTREME else 1,
+                                   f"Сильно грузит процессор: {_pct(f)}")
+            elif learned and f >= ONE_CORE and f >= 4 * r[0]:
+                cpu_flags[name] = (1, f"Нетипично: сейчас {_pct(f)}, обычно {_pct(r[0])}")
+            if m >= MEM_HEAVY * ram:
+                mem_flags[name] = (2 if m >= MEM_EXTREME * ram else 1,
+                                   f"Занимает {100 * m / ram:.0f}% всей памяти")
+            elif learned and m >= 2**30 and m >= 2 * r[1]:
+                mem_flags[name] = (1, f"Нетипично: сейчас {_gb(m)}, обычно {_gb(r[1])}")
+
+            r[2] += dt
+            r[0] += max(1 - math.exp(-dt / CPU_NORM), dt / r[2]) * (c - r[0])
+            r[1] += max(1 - math.exp(-dt / MEM_NORM), dt / r[2]) * (m - r[1])
+            r[3] = now
+        self.fast = fast
+        if now - self.saved > 600:
+            self.save()
+        return cpu_flags, mem_flags
+
+    def save(self):
+        self.saved = time.time()
+        data = {n: [round(c, 3), round(m), round(s), round(t)]
+                for n, (c, m, s, t) in self.db.items() if self.saved - t < FORGET}
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+            tmp.replace(self.path)
+        except OSError:
+            pass

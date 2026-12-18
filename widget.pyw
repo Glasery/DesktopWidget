@@ -1,0 +1,1694 @@
+"""Виджет рабочего стола: часы, календарь, процессор, память, видеокарта, сеть, звук.
+
+Перетаскивается мышью (временно, до возврата на место), щелчок по часам раскрывает календарь, правая кнопка - меню.
+"""
+import ctypes as C
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import winreg
+from collections import defaultdict
+from ctypes import wintypes as W
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+try:
+    from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+    from PySide6.QtGui import (QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter,
+                               QPainterPath, QPen, QPixmap, QPolygonF, QRegion)
+    from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox, QToolTip,
+                                   QWidget)
+except ImportError as e:  # у pythonw нет консоли, и ошибка осталась бы невидимой
+    C.windll.user32.MessageBoxW(None, f"Не хватает компонентов виджета. Запустите setup.bat "
+                                f"в его папке.\n\n{e}", "Виджет не запустился", 0x30)
+    sys.exit(1)
+
+import winstat
+from audio import Volume
+from norms import Norms
+
+try:
+    import pynvml
+except ImportError:
+    pynvml = None
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "config.json"
+NORMS = HERE / "norms.json"
+PID_FILE = HERE / "widget.pid"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "DesktopWidget"
+
+WIDTH, PAD, ROW = 236, 14, 17
+INNER = WIDTH - 2 * PAD
+# Программ в списке: меньше TOP_MIN только по выбору человека, TOP_MAX - когда заполняют экран
+TOP_MIN, TOP_MAX = 3, 40
+TOP_CHOICE = 0, 1, 2, 3, 5, 7, 10, 15, 20  # на выбор, если виджет не на всю высоту
+DISKS_MIN = 4  # ради стольких дисков виджет уменьшится, остальные - только если влезут
+DIAL = 144
+SNAP = 40  # отпустили ближе этого к своему месту - виджет встаёт точно на него
+EDGE = 6  # отступ от края экрана, когда место не выбрано вручную: правый верхний угол
+GAP = 13  # отступ под блоком до разделительной линии
+# Темы: название, фон, акцент. Меняются по кругу значком слева от часов
+THEMES = (("Графит", "#121418", "#f07828"), ("Уголь", "#1d1916", "#d9a066"),
+          ("Кофе", "#2a1d15", "#d3a273"), ("Терракота", "#3d2518", "#d68a66"),
+          ("Вино", "#2d131b", "#cf9186"), ("Слива", "#281e32", "#ab9aca"),
+          ("Индиго", "#1c1f3a", "#96a2d8"), ("Полночь", "#10203a", "#83a9d8"),
+          ("Океан", "#0f2b38", "#72b3c4"), ("Петроль", "#0f3231", "#74b8a9"),
+          ("Хвоя", "#16301f", "#92b98f"), ("Олива", "#2b2d1a", "#bcb878"),
+          ("Шалфей", "#2b3830", "#afc8b0"), ("Сланец", "#222c38", "#8fb2d4"),
+          ("Сталь", "#2d3239", "#b3c0ce"), ("Чёрный", "#060708", "#b9a98c"))
+LINE = QColor(255, 255, 255, 28)
+TEXT, DIM = QColor(232, 234, 237), QColor(150, 156, 165)
+FAINT = QColor(255, 255, 255, 75)
+LEVELS = QColor(120, 200, 120), QColor(240, 180, 70), QColor(240, 95, 85)
+TINTS = None, QColor(240, 180, 70, 45), QColor(240, 95, 85, 70)
+LEFT, CENTER, RIGHT = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
+
+# Когда подсвечивать: (жёлтый, красный)
+GPU_TEMP = 80, 87
+CPU_LOAD = 60, 85
+MEM_LOAD = 75, 90
+DISK_LOW = 50 * 2**30, 10 * 2**30  # жёлтый: свободно < 50 ГБ и < 10% или просто < 10 ГБ
+
+MONTHS = ("Январь Февраль Март Апрель Май Июнь Июль Август Сентябрь "
+          "Октябрь Ноябрь Декабрь").split()
+MONTHS_GEN = ("января февраля марта апреля мая июня июля августа сентября "
+              "октября ноября декабря").split()
+DAYS = "понедельник вторник среда четверг пятница суббота воскресенье".split()
+BLOCKS = (("cpu", "Процессор"), ("memory", "Память"), ("page", "Подкачка"), ("disks", "Диски"),
+          ("gpu", "Видеокарта"), ("net", "Интернет"), ("volume", "Громкость"),
+          ("buttons", "Кнопки внизу"))
+COMPRESSED = "MemCompression", "Memory Compression"
+
+BUTTONS = (("curtain", "\ue746", "Шторка: скрыть рабочий стол на время звонка"),
+           ("tasks", "\ue9d9", "Диспетчер задач"),
+           ("steam", "\ue7fc", "Steam"),
+           ("panel", "\ue713", "Панель управления"),
+           ("netcenter", "\ue968", "Центр управления сетями и общим доступом"),
+           ("restart", "\ue72c", "Перезагрузить"))
+
+user32 = C.WinDLL("user32", use_last_error=True)
+user32.FindWindowW.restype = W.HWND
+user32.FindWindowW.argtypes = [W.LPCWSTR, W.LPCWSTR]
+user32.FindWindowExW.restype = W.HWND
+user32.FindWindowExW.argtypes = [W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR]
+user32.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+user32.IsWindow.argtypes = [W.HWND]
+user32.GetForegroundWindow.restype = W.HWND
+user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
+user32.GetWindow.argtypes = [W.HWND, W.UINT]
+user32.GetWindow.restype = W.HWND
+user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [W.HWND]
+WINEVENTPROC = C.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
+user32.SetWinEventHook.argtypes = [W.UINT, W.UINT, W.HMODULE, WINEVENTPROC, W.DWORD, W.DWORD,
+                                   W.UINT]
+user32.SetWinEventHook.restype = W.HANDLE
+user32.SetWindowPos.argtypes = [W.HWND, W.HWND] + [C.c_int] * 4 + [W.UINT]
+kernel32 = C.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateMutexW.restype = W.HANDLE
+kernel32.CreateMutexW.argtypes = [C.c_void_p, W.BOOL, W.LPCWSTR]
+
+
+def use_theme(name):
+    """Перекрашивает всё; незнакомое название - первая тема. Возвращает, какая включена."""
+    global SOLID, BG, FROSTED, HALO, ACCENT, ON_ACCENT
+    name, back, accent = next((t for t in THEMES if t[0] == name), THEMES[0])
+
+    def shade(alpha):
+        c = QColor(back)
+        c.setAlpha(alpha)
+        return c
+
+    # За часами и календарём. На глаз сплошной, но при ровно 255 Qt рисует текст с каймой
+    SOLID, BG, FROSTED, HALO = shade(254), shade(215), shade(170), shade(150)
+    ACCENT = QColor(accent)
+    r, g, b = (x ** 2.2 for x in (ACCENT.redF(), ACCENT.greenF(), ACCENT.blueF()))
+    ON_ACCENT = SOLID if .2126 * r + .7152 * g + .0722 * b > .33 else TEXT
+    return name
+
+
+use_theme(None)
+
+
+def num(x, digits=1):
+    return f"{x:.{digits}f}".replace(".", ",")
+
+
+def fmt_mb(n):
+    mb = n / 2**20
+    return f"{num(mb / 1024)} ГБ" if mb >= 1000 else f"{mb:.0f} МБ"
+
+
+def fmt_disk(n):
+    gb = n / 2**30
+    return f"{num(gb / 1024)} ТБ" if gb >= 1000 else f"{gb:.0f} ГБ"
+
+
+def level(value, limits):
+    return 2 if value >= limits[1] else 1 if value >= limits[0] else 0
+
+
+def run_action(what):
+    """Кнопки. Перезагрузка без /f: программы успеют спросить о несохранённом."""
+    if what == "tasks":
+        os.startfile("taskmgr.exe")
+    else:
+        exe, *args = {"panel": ["control.exe"],
+                      "netcenter": ["control.exe", "/name", "Microsoft.NetworkAndSharingCenter"],
+                      "restart": ["shutdown.exe", "/r", "/t", "0"]}[what]
+        subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "System32" / exe), *args],
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+# Запускает Steam, а если он уже работает, открывает его окно
+STEAM_ARGS = "-- steam://open/main"
+
+
+def find_steam():
+    """Путь, который Steam сам записал в реестр; None, если его там нет или файл пропал."""
+    for root, key, name, tail in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamExe", ""),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath",
+             "steam.exe")):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                path = Path(winreg.QueryValueEx(k, name)[0]) / tail
+        except OSError:
+            continue
+        if path.is_file():
+            return path.resolve()  # с настоящими заглавными буквами
+    return None
+
+
+# --- данные -------------------------------------------------------------------
+class Gpu:
+    """Показания NVIDIA. Чего карта не отдаёт, то остаётся None.
+
+    Для других карт, в том числе встроенных, - загрузка и память по счётчикам Windows:
+    температуру и питание без сторонних программ у них не узнать."""
+
+    def __init__(self):
+        self.dev, self.other, self.retry = None, None, 0
+        self.connect()
+
+    def connect(self):
+        self.retry = time.monotonic() + 30
+        if pynvml:
+            try:
+                pynvml.nvmlInit()
+                dev = pynvml.nvmlDeviceGetHandleByIndex(0)
+                name = pynvml.nvmlDeviceGetName(dev)
+                self.name = name.replace("NVIDIA ", "").replace("GeForce ", "")
+                self.dev = dev
+                return
+            except pynvml.NVMLError:
+                pass
+        card = winstat.video_card()
+        if card and card.vendor != 0x10DE:  # у NVIDIA просто ещё не готов драйвер
+            self.name = " ".join(re.sub(r"\((R|TM|C)\)", " ", card.name, flags=re.I).split())
+            self.other = winstat.CardCounters(card)
+
+    def _get(self, fn, *args):
+        try:
+            return fn(self.dev, *args)
+        except pynvml.NVMLError:
+            return None
+
+    def read(self):
+        if self.other:
+            util, used = self.other.read()
+            return {"temp": None, "util": util, "used": used, "total": self.other.total,
+                    "power": None, "fan": None}
+        if not self.dev and time.monotonic() >= self.retry:
+            self.connect()  # при входе в Windows драйвер мог быть ещё не готов
+        if not self.dev:
+            return None
+        util = self._get(pynvml.nvmlDeviceGetUtilizationRates)
+        mem = self._get(pynvml.nvmlDeviceGetMemoryInfo)
+        power = self._get(pynvml.nvmlDeviceGetPowerUsage)
+        return {
+            "temp": self._get(pynvml.nvmlDeviceGetTemperature, pynvml.NVML_TEMPERATURE_GPU),
+            "util": util.gpu if util else None,
+            "used": mem.used if mem else None,
+            "total": mem.total if mem else None,
+            "power": round(power / 1000) if power is not None else None,
+            "fan": self._get(pynvml.nvmlDeviceGetFanSpeed),
+        }
+
+
+class Sampler:
+    """Считает нагрузку между двумя опросами."""
+
+    def __init__(self):
+        self.prev = {p.pid: p for p in winstat.processes()}
+        self.times, self.at = winstat.cpu_times(), time.monotonic()
+        self.freq, self.norms = winstat.CpuFreq(), Norms(NORMS)
+
+    def read(self):
+        procs, at = winstat.processes(), time.monotonic()
+        idle, total = winstat.cpu_times()
+        d_idle, d_total = idle - self.times[0], max(total - self.times[1], 1)
+        dt, self.times, self.at = at - self.at, (idle, total), at
+        cpu, mem = defaultdict(float), defaultdict(int)
+        compressed = 0
+        for p in procs:
+            if p.name in COMPRESSED:
+                compressed += p.private
+                continue
+            old = self.prev.get(p.pid)
+            # Windows раздаёт pid заново: у нового процесса счётчик меньше старого
+            base = old.cpu if old and old.name == p.name and old.cpu <= p.cpu else 0
+            cpu[p.name] += 100 * (p.cpu - base) / d_total
+            mem[p.name] += p.private
+        self.prev = {p.pid: p for p in procs}
+        used, size = winstat.memory()
+        cpu_flags, mem_flags = self.norms.update(dt, cpu, mem, size)
+
+        def top(values, flags, fmt):
+            names = sorted(values, key=values.get, reverse=True)[:TOP_MAX]
+            return [(n, fmt(values[n]), *flags.get(n, (0, ""))) for n in names]
+
+        return {
+            "cpu": max(0.0, 100 * (1 - d_idle / d_total)),
+            "freq": self.freq.read(),
+            "cpu_top": top(cpu, cpu_flags, lambda v: num(v) + "%"),
+            "mem": (used, size),
+            "mem_top": top(mem, mem_flags, fmt_mb),
+            "compressed": compressed,
+            "pagefile": winstat.pagefile(),
+        }
+
+
+class Background(threading.Thread):
+    """Пинг и диски могут ждать ответа, поэтому они в стороне от окна."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.ping = self.ip = None
+        self.ready, self.disks = False, winstat.disks()
+        self.hidden, self.wake = (), threading.Event()  # скрытое не опрашиваем
+
+    def run(self):
+        while True:
+            self.step()
+            self.wake.wait(10)
+            self.wake.clear()
+
+    def step(self):
+        if "disks" not in self.hidden:
+            self.disks = winstat.disks()
+        if "net" not in self.hidden:
+            self.ip, self.ping = winstat.local_ip(), winstat.ping()
+            self.ready = True
+
+
+# --- шторка -------------------------------------------------------------------
+class _Accent(C.Structure):
+    _fields_ = [("state", C.c_int), ("flags", C.c_int), ("color", C.c_uint), ("anim", C.c_int)]
+
+
+class _Composition(C.Structure):
+    _fields_ = [("attribute", C.c_int), ("data", C.c_void_p), ("size", C.c_size_t)]
+
+
+CLEAR, BLUR, GLASS = 0, 3, 4  # без эффекта, простое размытие, матовое стекло
+
+
+def frost(hwnd, kind=GLASS):
+    """Размывает всё, что позади окна. False, если Windows этого не умеет или это отключено."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows"
+                            r"\CurrentVersion\Themes\Personalize") as k:
+            if not winreg.QueryValueEx(k, "EnableTransparency")[0]:
+                return False
+        done = False
+        # С простого размытия на матовое Windows молча не переключается, только через «без эффекта»
+        for state in (CLEAR, GLASS) if kind == GLASS else (kind,):
+            accent = _Accent(state, 0, 0x01181412, 0)
+            data = _Composition(19, C.cast(C.byref(accent), C.c_void_p), C.sizeof(accent))
+            done = bool(user32.SetWindowCompositionAttribute(W.HWND(hwnd), C.byref(data)))
+        return done
+    except (OSError, AttributeError):
+        return False
+
+
+def above(high, low):
+    """Лежит ли окно high выше окна low."""
+    while low and low != high:
+        low = user32.GetWindow(low, 3)  # следующее окно выше
+    return bool(low)
+
+
+def desktop():
+    """Верхнее из окон рабочего стола. По Win+D проводник поднимает их над программами."""
+    found, w = user32.FindWindowW("Progman", None), None
+    while w := user32.FindWindowExW(None, w, "WorkerW", None):
+        if user32.IsWindowVisible(w) and above(w, found):
+            found = w
+    return found
+
+
+def on_screen(hwnd):
+    """Видно ли окно: показано, не свёрнуто, не спрятано системой и не пустое."""
+    if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return False
+    r, hidden = W.RECT(), W.DWORD()
+    C.windll.dwmapi.DwmGetWindowAttribute(W.HWND(hwnd), 14, C.byref(hidden), 4)
+    user32.GetWindowRect(hwnd, C.byref(r))
+    return not hidden.value and r.right - r.left > 1 and r.bottom - r.top > 1
+
+
+class Strip(QWidget):
+    """Рамка поверх панели задач, пока шторка сплошная: от кнопки «Пуск» до края шторки.
+
+    Окно само следит, чтобы быть выше панели. Делать панель его владельцем нельзя: это связывает
+    ввод двух программ, и зависание одной вешает другую, вместе со всем проводником."""
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setWindowTitle("DesktopWidgetStrip")
+
+    @staticmethod
+    def spot(tray, screen, right):
+        """Место рамки; None, если панель не внизу и не вверху этого экрана или места мало."""
+        bar, start = W.RECT(), W.RECT()
+        if not tray or not user32.GetWindowRect(tray, C.byref(bar)):
+            return None
+        button = user32.FindWindowExW(tray, None, "Start", None)
+        if not button or not user32.GetWindowRect(button, C.byref(start)):
+            start.right = bar.left + 48
+        k = screen.devicePixelRatio()
+        left, top, bottom = (round(x / k) for x in (start.right, bar.top, bar.bottom))
+        rect = QRect(left + 2, top, right - left - 2, bottom - top)
+        wide = bar.right - bar.left > bar.bottom - bar.top
+        return rect if wide and rect.width() >= 40 and screen.geometry().contains(rect) else None
+
+    @staticmethod
+    def sunk(tray, screen):
+        """Активная программа развёрнута на весь экран, и панель задач ушла под неё."""
+        front, r, kind = user32.GetForegroundWindow(), W.RECT(), C.create_unicode_buffer(64)
+        if not front or not user32.GetWindowRect(front, C.byref(r)):
+            return False
+        user32.GetClassNameW(front, kind, 64)
+        g, k = screen.geometry(), screen.devicePixelRatio()
+        if kind.value in ("Progman", "WorkerW") or r.left > g.left() * k \
+                or r.top > g.top() * k or r.right < (g.right() + 1) * k \
+                or r.bottom < (g.bottom() + 1) * k:
+            return False
+        return not above(tray, front)
+
+    def cover(self, screen, right):
+        tray = user32.FindWindowW("Shell_TrayWnd", None)
+        rect = self.spot(tray, screen, right)
+        if not rect or self.sunk(tray, screen):
+            self.hide()
+            return
+        if rect != self.geometry():
+            self.setGeometry(rect)
+        if not self.isVisible():
+            self.show()
+        if above(tray, int(self.winId())):  # по панели щёлкнули, и она поднялась
+            user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x13)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        # Заливка до самого края и ниже: сглаженная граница просвечивала, и сквозь нижний ряд
+        # точек было видно синее подчёркивание запущенных программ
+        area = QRectF(self.rect()).adjusted(0, 0, 0, 20)
+        p.setPen(Qt.NoPen)
+        p.setBrush(SOLID)
+        p.drawRoundedRect(area, 8, 8)
+        p.setPen(QPen(QColor(255, 255, 255, 50), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(area.adjusted(.5, .5, -.5, 0), 8, 8)
+
+
+class Curtain(QWidget):
+    """Матовая панель поверх значков рабочего стола, но под всеми программами.
+
+    Одной прозрачности мало: названия файлов сквозь неё читаются. Поэтому фон размыт,
+    а если размыть не вышло или так выбрано кнопкой, шторка сплошная.
+    Ширина в настройках: None - треть экрана, "full" - до виджета, число - отступ справа.
+    """
+    GRIP, MIN, STICK, RADIUS = 12, 120, 12, 12
+    BUTTONS = {key: QRectF(16 + 30 * i, 16, 24, 24) for i, key in
+               enumerate(("close", "full", "solid"))}
+
+    def __init__(self, widget):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_AlwaysShowToolTips)
+        self.setMouseTracking(True)
+        self.setWindowTitle("DesktopWidgetCurtain")
+        self.widget, self.strip = widget, Strip()
+        self.right = 0  # отступ от правого края экрана
+        self.back = None  # ширина, к которой вернёт вторая кнопка
+        self.pull = self.target = self.over = self.down = None
+        self.frosted = self.light = False
+        self.locked = False  # замок закрыт: шторку нельзя ни убрать, ни изменить
+        self.f_icon = Widget._font(11, family="Segoe MDL2 Assets")
+        # Не чаще раза за кадр; обычный таймер грубый и пропускал бы каждый четвёртый
+        self.frame = QTimer(self, singleShot=True, interval=12, timerType=Qt.PreciseTimer)
+        self.frame.timeout.connect(self.follow)
+        # Пока панель задач закрыта: держать рамку выше неё и прятать под полноэкранными
+        self.guard = QTimer(self, interval=50)
+        self.guard.timeout.connect(self.cover)
+
+    # --- размер -------------------------------------------------------------
+    def room(self):
+        screen = QGuiApplication.screenAt(self.widget.geometry().center())
+        return (screen or QGuiApplication.primaryScreen()).availableGeometry()
+
+    def reach(self):
+        """Отступ справа, при котором шторка доходит до виджета с зазором EDGE."""
+        area, edge = self.room(), self.widget.home().x() - EDGE
+        return area.right() + 1 - edge if edge - area.left() >= self.MIN else EDGE
+
+    def wanted(self):
+        area, saved = self.room(), self.widget.cfg["curtain"]
+        if isinstance(saved, list):  # прежние настройки: [слева, (сверху,) справа(, снизу)]
+            saved = saved[len(saved) // 2]
+        third = area.width() - area.width() // 3
+        if saved == "full":
+            return self.reach()
+        if saved is None or area.width() - saved < self.MIN:
+            saved = third
+        return max(saved, self.reach())
+
+    def place(self):
+        area = self.room()
+        if not self.pull:
+            self.right = self.wanted()
+        # верх и низ вровень с виджетом, но уменьшенный виджет не должен открыть низ стола
+        bottom, level = area.bottom() + 1 - EDGE, self.widget.corner().y() + self.widget.height()
+        if bottom - ROW <= level < bottom:
+            bottom = level
+        rect = QRect(area.left(), area.top() + EDGE,
+                     area.width() - self.right, bottom - area.top() - EDGE)
+        if rect != self.geometry():
+            self.setGeometry(rect)
+            self.update()
+        self.cover()
+
+    def cover(self):
+        """Сплошная шторка закрывает и панель задач, матовая - нет."""
+        if self.strip.testAttribute(Qt.WA_WState_Created) \
+                and not user32.IsWindow(int(self.strip.winId())):
+            self.strip = Strip()  # окно рамки пропало, нужно новое
+        if self.isVisible() and self.widget.cfg["curtain_solid"]:
+            screen = QGuiApplication.screenAt(self.geometry().center())
+            self.strip.cover(screen or QGuiApplication.primaryScreen(), self.geometry().right() + 1)
+            if not self.guard.isActive():
+                self.guard.start()
+        else:
+            self.guard.stop()
+            self.strip.hide()
+
+    def remember(self, width):
+        if width == "full" and self.widget.cfg["curtain"] != "full":
+            self.back = self.widget.cfg["curtain"]
+        self.widget.cfg["curtain"] = width
+        self.widget.save()
+        self.place()
+        self.update()
+
+    def held(self):
+        return self.locked and self.isVisible()
+
+    def toggle_lock(self):
+        self.locked = not self.locked
+        self.set_over(None)
+        self.update()
+        self.widget.update()
+
+    def toggle_full(self):
+        self.remember(self.back if self.widget.cfg["curtain"] == "full" else "full")
+
+    # --- вид ----------------------------------------------------------------
+    def dress(self):
+        """Матовая или сплошная, как выбрано кнопкой."""
+        solid, hwnd = self.widget.cfg["curtain_solid"], int(self.winId())
+        self.frosted = frost(hwnd, CLEAR if solid else GLASS) and not solid
+        self.update()
+
+    def toggle_solid(self):
+        self.widget.cfg["curtain_solid"] = not self.widget.cfg["curtain_solid"]
+        self.widget.save()
+        self.dress()
+        self.widget.dress()
+        self.cover()
+
+    def showEvent(self, _):
+        self.dress()
+        self.cover()
+
+    def hideEvent(self, _):
+        self.guard.stop()
+        self.strip.hide()
+
+    def outline(self):
+        """Слева шторка упирается в край экрана, поэтому скруглены только правые углы."""
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()).adjusted(-2 * self.RADIUS, 0, 0, 0),
+                            self.RADIUS, self.RADIUS)
+        return path
+
+    def resizeEvent(self, _):
+        self.setMask(QRegion(self.outline().toFillPolygon().toPolygon())
+                     & QRegion(self.rect()))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), FROSTED if self.frosted else SOLID)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255, 50), 2))
+        p.drawPath(self.outline())
+        self.draw_badge(p)
+        p.setOpacity(.3 if self.locked else 1)  # под замком ручка и кнопки не работают
+        p.setPen(Qt.NoPen)
+        p.setBrush(ACCENT if self.over == "edge" else QColor(255, 255, 255, 60))
+        p.drawRoundedRect(QRectF(self.width() - 8, self.height() / 2 - 24, 4, 48), 2, 2)
+        p.setFont(self.f_icon)
+        for key, rect in self.BUTTONS.items():
+            hot = self.over == key
+            p.setPen(Qt.NoPen)
+            p.setBrush(LEVELS[2] if hot and key == "close"
+                       else QColor(255, 255, 255, 60 if hot else 25))
+            p.drawRoundedRect(rect, 6, 6)
+            p.setPen(QPen(TEXT, 1.2))
+            if key == "solid":  # кружок: наполовину пустой - матовая, целый - сплошная
+                dot = QRectF(rect.center().x() - 5, rect.center().y() - 5, 10, 10)
+                p.setBrush(TEXT if self.widget.cfg["curtain_solid"] else Qt.NoBrush)
+                p.drawEllipse(dot)
+                p.setBrush(TEXT)
+                p.drawPie(dot, 90 * 16, 180 * 16)
+            else:
+                full = self.widget.cfg["curtain"] == "full"
+                p.drawText(rect, Qt.AlignCenter, "\ue711" if key == "close"
+                           else "\ue73f" if full else "\ue740")
+
+    def badge(self):
+        """Место замка в середине шторки: на узкой он меньше."""
+        width = min(self.width() * .6, 132)
+        area = QRectF(0, 0, width, width * 184 / 120)
+        area.moveCenter(QPointF(self.width() / 2, self.height() * .47))
+        return area
+
+    def draw_badge(self, p):
+        """Навесной замок 120 x 184: дужка, корпус, в нём прорезаны скважина и слово private.
+
+        Когда замок открыт, дужка поднята и правый её конец висит над корпусом."""
+        area = self.badge()
+        p.save()
+        p.translate(area.topLeft())
+        p.scale(area.width() / 120, area.width() / 120)
+        p.translate(0, 24)
+        lift = 0 if self.locked else 15
+        arch = QPainterPath(QPointF(31, 64))
+        arch.lineTo(31, 37 - lift)
+        arch.arcTo(QRectF(31, 8 - lift, 58, 58), 180, -180)
+        arch.lineTo(89, 64 - lift)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 16), 14, Qt.SolidLine, Qt.FlatCap))
+        p.drawPath(arch)
+        body, hole, word = QPainterPath(), QPainterPath(), QPainterPath()
+        body.addRoundedRect(QRectF(0, 64, 120, 96), 14, 14)
+        hole.addEllipse(QPointF(60, 91), 9, 9)
+        slot = QPainterPath()
+        slot.addPolygon(QPolygonF([QPointF(56, 95), QPointF(64, 95), QPointF(67, 115),
+                                   QPointF(53, 115), QPointF(56, 95)]))
+        word.addText(0, 0, Widget._font(20, QFont.DemiBold), "private")
+        ink = word.boundingRect()
+        word.translate(60 - ink.center().x(), 143)
+        p.fillPath(body.subtracted(hole.united(slot)).subtracted(word), QColor(255, 255, 255, 24))
+        p.restore()
+
+    # --- мышь ---------------------------------------------------------------
+    def spot(self, pos):
+        """Что под мышью: правый край, кнопка или ничего. Под замком всегда ничего."""
+        if self.locked:
+            return None
+        if pos.x() >= self.width() - self.GRIP:
+            return "edge"
+        return next((k for k, rect in self.BUTTONS.items() if rect.contains(pos)), None)
+
+    def set_over(self, over):
+        if over == self.over:
+            return
+        self.over = over
+        cfg = self.widget.cfg
+        self.setToolTip({
+            "close": "Убрать шторку",
+            "full": "Вернуть прежнюю ширину" if cfg["curtain"] == "full"
+                    else "Развернуть до виджета",
+            "solid": "Сделать матовой" if cfg["curtain_solid"] else "Сделать непрозрачной",
+        }.get(over, ""))
+        self.setCursor(Qt.SizeHorCursor if over == "edge"
+                       else Qt.PointingHandCursor if over else Qt.ArrowCursor)
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.down = self.spot(e.position())
+            if self.down == "edge":
+                self.pull = e.globalPosition().toPoint().x(), self.right
+
+    def mouseMoveEvent(self, e):
+        if self.pull:
+            self.target = e.globalPosition().toPoint().x()
+            if not self.frame.isActive():
+                self.follow()
+        else:
+            self.set_over(self.spot(e.position()))
+
+    def follow(self):
+        """Догоняет мышь. Матовое стекло при смене размера даёт 20 кадров в секунду,
+        простое размытие - 60, поэтому на время движения переключаемся на него."""
+        if not self.pull or self.target is None:
+            return
+        if self.frosted and not self.light:
+            self.light = frost(int(self.winId()), BLUR)
+        at, start = self.pull
+        value, self.target = start + at - self.target, None
+        value, full = min(value, self.room().width() - self.MIN), self.reach()
+        self.right = full if value < full + self.STICK else value
+        self.place()
+        self.frame.start()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        down, self.down = self.down, None
+        if self.pull:
+            self.follow()
+            self.frame.stop()
+            moved, self.pull = self.right != self.pull[1], None
+            if self.light:
+                self.light = False
+                self.dress()
+            if moved:
+                self.remember("full" if self.right == self.reach() else self.right)
+        elif down and down == self.spot(e.position()):
+            self.set_over(None)
+            {"close": self.widget.toggle_curtain, "full": self.toggle_full,
+             "solid": self.toggle_solid}[down]()
+
+    def leaveEvent(self, _):
+        if not self.pull:
+            self.set_over(None)
+
+    def contextMenuEvent(self, e):
+        if self.locked:
+            return
+        menu = QMenu(self)
+        menu.addAction("Вернуть исходный размер", lambda: self.remember(None))
+        menu.addAction("Убрать шторку", self.widget.toggle_curtain)
+        menu.exec(e.globalPos())
+        menu.deleteLater()
+
+
+# --- окно ---------------------------------------------------------------------
+class StayMenu(QMenu):
+    """Меню с галочками, которое не закрывается от щелчка: можно отметить сразу несколько."""
+
+    def mouseReleaseEvent(self, e):
+        a = self.activeAction()
+        if a and a.isEnabled() and a.isCheckable():
+            a.trigger()
+        else:
+            super().mouseReleaseEvent(e)
+
+
+class Widget(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_AlwaysShowToolTips)
+        self.setMouseTracking(True)
+        self.setWindowTitle("DesktopWidget")
+        self.cfg = {"pos": None, "interval": 2,
+                    "curtain": None, "curtain_solid": False,
+                    "theme": None, "steam": None, "pc": None,
+                    "hidden": [], "compact": False,
+                    "top_cpu": 5, "top_memory": 5}
+        try:
+            self.cfg.update(json.loads(CONFIG.read_text("utf-8")))
+        except (OSError, ValueError):
+            pass
+        for old in "locked", "calendar":  # осталось от прежних версий
+            self.cfg.pop(old, None)
+        self.settle()
+        self.away = None  # куда виджет временно отодвинули; после перезапуска он снова дома
+        self.f_dial = self._font(15)
+        self.f_arrow = self._font(11, family="Segoe MDL2 Assets")
+        self.f_head = self._font(13, QFont.DemiBold)
+        self.f_text = self._font(12)
+        self.f_icon = self._font(17, family="Segoe MDL2 Assets")
+        self.gpu, self.sampler, self.audio = Gpu(), Sampler(), Volume()
+        self.back = Background()
+        self.back.hidden = tuple(self.cfg["hidden"])
+        self.cfg["curtain_solid"] = False  # первый раз шторка всегда открывается матовой
+        self.curtain = Curtain(self)  # при запуске всегда убрана
+        self.cfg["theme"] = use_theme(self.cfg["theme"])
+        self.base = BG  # фон под показателями
+        self.hits, self.hover, self.armed = [], None, None
+        self.pressed = self.grip = self.press_at = None
+        self.moved = False
+        self.layout_key = None
+        self.k = 1.0  # во сколько раз виджет уменьшен, чтобы влезть в экран
+        self.full = self.cpu_n = self.mem_n = self.disk_n = 0  # высота до уменьшения и строки
+        self.split = 0  # где кончается календарь и начинается полупрозрачная часть
+        self.month = None  # (год, месяц), если в календаре открыт не текущий
+        self.arm_timer = QTimer(self, singleShot=True, interval=6000)
+        self.arm_timer.timeout.connect(self.disarm)
+        self.data = self.collect()
+        self.fit()
+        self.back.start()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(self.cfg["interval"] * 1000)
+        self.front_proc = WINEVENTPROC(self.on_front)  # ссылку держим, пока жив виджет
+        self.hook = user32.SetWinEventHook(3, 3, None, self.front_proc, 0, 0, 0)
+
+    def settle(self):
+        """Папку перенесли на другой компьютер: место, размеры, путь и нормы там свои."""
+        pc = os.environ.get("COMPUTERNAME", "")
+        if self.cfg["pc"] == pc:
+            return
+        if self.cfg["pc"]:
+            self.cfg.update(pos=None, curtain=None, steam=None)
+            try:
+                NORMS.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.cfg["pc"] = pc
+        self.save()
+
+    @staticmethod
+    def _font(px, weight=QFont.Normal, family="Segoe UI"):
+        f = QFont(family)
+        f.setPixelSize(px)
+        f.setWeight(weight)
+        return f
+
+    def collect(self):
+        return {"now": datetime.now(), **self.devices(), **self.sampler.read()}
+
+    def shows(self, block):
+        return block not in self.cfg["hidden"]
+
+    def devices(self):
+        """Всё, кроме программ. Скрытое не опрашиваем."""
+        b = self.back
+        return {"gpu": self.gpu.read() if self.shows("gpu") else None,
+                "volume": self.audio.read() if self.shows("volume") else None,
+                "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else []}
+
+    def set_block(self, block, on):
+        """Показать или скрыть блок либо кнопку."""
+        if not on and block in ("buttons", "restart"):
+            self.disarm()  # вопрос о перезагрузке исчезает вместе с кнопкой
+        hidden = [k for k, *_ in BLOCKS + BUTTONS
+                  if (not on if k == block else not self.shows(k))]
+        self.cfg["hidden"], self.back.hidden = hidden, tuple(hidden)
+        self.back.wake.set()
+        self.data.update(self.devices())
+        self.reshape()
+
+    def set_top(self, block, count):
+        self.cfg["top_" + block] = count
+        self.reshape()
+
+    def set_compact(self, on):
+        self.cfg["compact"] = on
+        self.reshape()
+
+    def reshape(self):
+        self.save()
+        self.fit()
+        if self.curtain.isVisible():
+            self.curtain.place()
+        self.update()
+
+    def tick(self):
+        self.stack()
+        if self.curtain.isVisible() and not self.curtain.pull:
+            self.curtain.place()
+        self.data = self.collect()
+        self.fit()
+        if self.grip is None:
+            self.place()
+        self.update()
+
+    def shown_month(self):
+        now = self.data["now"]
+        return self.month or (now.year, now.month)
+
+    def calendar_days(self):
+        """Всегда 6 недель: месяц и дни соседних вокруг него, поэтому высота не скачет."""
+        first = date(*self.shown_month(), 1)
+        start = first - timedelta(days=first.weekday() or 7)
+        return [start + timedelta(days=i) for i in range(42)]
+
+    def flip_month(self, step):
+        year, month = self.shown_month()
+        n = year * 12 + month - 1 + step
+        now, target = self.data["now"], (n // 12, n % 12 + 1)
+        self.month = None if target == (now.year, now.month) else target
+
+    def fit(self):
+        """Подбирает высоту: прогоняет то же рисование вхолостую, когда состав меняется.
+        Строки, что влезают в экран, делят диски и программы; совсем мало - уменьшает всё.
+        compact: не растягивать списки программ на всю высоту экрана."""
+        room = self.curtain.room().height() - 2 * EDGE
+        key = (room, tuple(self.cfg["hidden"]), self.cfg["compact"], self.cfg["top_cpu"],
+               self.cfg["top_memory"], bool(self.data["gpu"]), bool(self.gpu.other),
+               self.data["volume"] is None, len(self.data["disks"]))
+        if key == self.layout_key:
+            return
+        self.layout_key = key
+        blank = QPixmap(1, 1)
+        p = QPainter(blank)
+        self.cpu_n = self.mem_n = self.disk_n = 0
+        bare, disks = math.ceil(self.draw(p)), len(self.data["disks"])
+        want = {x: self.cfg["top_" + x] if self.cfg["compact"] else TOP_MAX
+                for x in ("memory", "cpu") if self.shows(x)}
+        tops = {x: min(TOP_MIN, n) for x, n in want.items()}
+        least = sum(tops.values())
+        self.k = min(1.0, room / (bare + ROW * (least + min(disks, DISKS_MIN))))
+        lines = int((room / self.k - bare) / ROW + .001)
+        self.disk_n = min(disks, lines - least)
+        for _ in range(lines - self.disk_n - least):  # остаток - по строке тому, кто короче
+            short = [x for x in tops if tops[x] < want[x]]
+            if not short:
+                break
+            tops[min(short, key=tops.get)] += 1
+        self.cpu_n, self.mem_n = tops.get("cpu", 0), tops.get("memory", 0)
+        self.full = math.ceil(self.draw(p))
+        p.end()
+        self.setFixedSize(round(WIDTH * self.k), int(self.full * self.k))
+        self.place()
+
+    def fitted(self, x, y):
+        """Ближайшее место, где виджет целиком на экране; None, если такого экрана нет."""
+        g = QRect(x, y, self.width(), self.height())
+        points = g.center(), g.topLeft(), g.topRight(), g.bottomLeft(), g.bottomRight()
+        screen = next(filter(None, map(QGuiApplication.screenAt, points)), None)
+        if not screen:
+            return None
+        area = screen.availableGeometry()
+        return QPoint(max(area.left(), min(x, area.right() + 1 - self.width())),
+                      max(area.top(), min(y, area.bottom() + 1 - self.height())))
+
+    def corner(self):
+        area = QGuiApplication.primaryScreen().availableGeometry()
+        return self.fitted(area.right() + 1 - self.width() - EDGE, area.top() + EDGE)
+
+    def home(self):
+        """Постоянное место: выбранное вручную или правый верхний угол."""
+        return self.cfg["pos"] and self.fitted(*self.cfg["pos"]) or self.corner()
+
+    def place(self):
+        """Ставит куда положено, даже если окно сдвинула Windows."""
+        at = self.away and self.fitted(self.away.x(), self.away.y()) or self.home()
+        if at != self.pos():
+            self.move(at)
+
+    def drop(self):
+        """Отпустили мышью: рядом со своим местом или с углом - прилипает, иначе стоит тут."""
+        def near(a, b):
+            return max(abs(a.x() - b.x()), abs(a.y() - b.y())) <= SNAP
+
+        at = self.fitted(self.x(), self.y())
+        if at:
+            self.away = None if near(at, self.home()) else \
+                self.corner() if near(at, self.corner()) else at
+        self.place()
+
+    def pin(self):
+        """Исходное положение: правый верхний угол, что бы ни было выбрано раньше."""
+        self.away = self.cfg["pos"] = None
+        self.save()
+        self.place()
+
+    def make_home(self):
+        self.cfg["pos"] = None if self.pos() == self.corner() else [self.x(), self.y()]
+        self.away = None
+        self.save()
+
+    def showEvent(self, _):
+        QTimer.singleShot(0, self.stack)
+
+    def layers(self):
+        """Окна виджета снизу вверх."""
+        return ([self.curtain] if self.curtain.isVisible() else []) + [self]
+
+    def stack(self):
+        """Кладёт окна прямо на рабочий стол, под все программы. Делать рабочий стол владельцем
+        окон нельзя: это связывает ввод двух программ, и зависание одной вешает другую."""
+        floor, ours = desktop(), [int(x.winId()) for x in self.layers()]
+        if not floor or not self.isVisible() or self.stacked(floor, ours):
+            return
+        for hwnd in ours:
+            after = user32.GetWindow(floor, 3)
+            if after != hwnd:
+                # 0x400: в обход Qt, которая любое перемещение превращает в «на самый низ»
+                user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x413)
+            floor = hwnd
+
+    @staticmethod
+    def stacked(floor, ours):
+        """Верно ли лежат: над столом, в своём порядке, и ни одной программы под ними."""
+        ours, hwnd = list(ours), floor
+        while ours:
+            hwnd = user32.GetWindow(hwnd, 3)
+            if not hwnd:
+                return False
+            if hwnd == ours[0]:
+                ours.pop(0)
+            elif on_screen(hwnd):
+                return False
+        return True
+
+    def on_front(self, *_):
+        """Сменилось активное окно, в том числе по Win+D. Проводник двигает окна не сразу."""
+        for ms in 0, 60, 200, 500:
+            QTimer.singleShot(ms, self.stack)
+
+    def toggle_curtain(self):
+        if self.curtain.isVisible():
+            self.curtain.hide()
+            self.dress()
+            self.stack()
+        else:
+            self.curtain.locked = False  # открывается всегда с открытым замком
+            self.curtain.place()
+            self.curtain.show()
+            self.dress()
+            self.stack()
+
+    def dress(self):
+        """Фон под показателями: вместе со шторкой матовый или сплошной, без неё обычный."""
+        on, hwnd = self.curtain.isVisible(), int(self.winId())
+        glass = on and not self.cfg["curtain_solid"] and frost(hwnd)
+        if glass:  # размытие заливает и углы окна, поэтому их приходится срезать
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()), 12 * self.k, 12 * self.k)
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        else:
+            frost(hwnd, CLEAR)
+            self.clearMask()
+        self.base = FROSTED if glass else SOLID if on else BG
+        self.update()
+
+    def resizeEvent(self, _):
+        self.dress()
+
+    def save(self):
+        try:
+            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False), "utf-8")
+        except OSError:  # папка только для чтения: работаем, просто не запоминаем
+            pass
+
+    # --- рисование ----------------------------------------------------------
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self.k, self.k)
+        frame = QRectF(0, 0, WIDTH, self.full).adjusted(.5, .5, -.5, -.5)
+        for top, bottom, color in (0, self.split, SOLID), (self.split, self.full + 2, self.base):
+            p.setClipRect(0, top, WIDTH, bottom - top)
+            self.box(p, frame, color, 12)
+        p.setClipping(False)
+        p.setPen(QPen(LINE, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(frame, 12, 12)
+        self.draw(p)
+
+    def draw(self, p):
+        """Рисует всё и возвращает нижний край. Заодно запоминает, куда можно нажать."""
+        self.hits = []
+        y = self.draw_clock(p, PAD)
+        y = self.draw_calendar(p, y)
+        self.split = round(y)
+        if self.curtain.isVisible() and self.cfg["curtain_solid"]:
+            # сплошная шторка прячет и показатели; место остаётся, чтобы кнопки не прыгали
+            blank, known = QPixmap(1, 1), len(self.hits)
+            q = QPainter(blank)
+            y = self.draw_data(q, y)
+            q.end()
+            del self.hits[known:]  # иначе всё было бы видно в подсказках
+        else:
+            y = self.draw_data(p, y)
+        y = self.draw_volume(p, y)
+        return self.draw_buttons(p, y) + 10
+
+    def draw_data(self, p, y):
+        for part, *blocks in ((self.draw_cpu, "cpu"), (self.draw_memory, "memory"),
+                              (self.draw_storage, "page", "disks"), (self.draw_gpu, "gpu"),
+                              (self.draw_net, "net")):
+            if any(map(self.shows, blocks)):
+                y = part(p, y)
+        return y
+
+    def put(self, p, y, h, text, color, font, align=LEFT, x=PAD, w=INNER):
+        p.setFont(font)
+        p.setPen(color)
+        p.drawText(QRectF(x, y, w, h), int(align | Qt.AlignVCenter), text)
+
+    def box(self, p, rect, color, radius=5):
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(rect, radius, radius)
+
+    def head(self, p, y, title, value, pct=None, lvl=0, alert=0, rows=0, value_color=None):
+        """Заголовок блока. alert подсвечивает весь блок вместе с rows строками под ним."""
+        p.setPen(QPen(LINE, 1))
+        p.drawLine(PAD, y, WIDTH - PAD, y)
+        h = 30 if pct is None else 40
+        if alert:
+            self.box(p, QRectF(5, y + 5, WIDTH - 10, h + rows * ROW), TINTS[alert], 7)
+        self.put(p, y + 10, 18, title, TEXT, self.f_head)
+        self.put(p, y + 10, 18, value, value_color or TEXT, self.f_head, RIGHT)
+        if pct is not None:
+            self.box(p, QRectF(PAD, y + 31, INNER, 4), LINE, 2)
+            if pct >= 1:
+                self.box(p, QRectF(PAD, y + 31, max(4, INNER * min(pct, 100) / 100), 4),
+                         LEVELS[lvl], 2)
+        return y + h
+
+    def rows(self, p, y, items):
+        """items: (название, значение[, уровень, подсказка])."""
+        for name, value, *flag in items:
+            lvl, why = flag or (0, "")
+            rect = QRectF(PAD - 5, y, INNER + 10, ROW)
+            if lvl:
+                self.box(p, rect.adjusted(0, .5, 0, -.5), TINTS[lvl], 4)
+            if why:
+                self.hits.append((rect, None, f"{name}\n{why}"))
+            p.setFont(self.f_text)
+            fm = p.fontMetrics()
+            room = INNER - fm.horizontalAdvance(value) - 8
+            self.put(p, y, ROW, fm.elidedText(name, Qt.ElideRight, room),
+                     LEVELS[lvl] if lvl else DIM, self.f_text)
+            self.put(p, y, ROW, value, LEVELS[lvl] if lvl else TEXT, self.f_text, RIGHT)
+            y += ROW
+        return y
+
+    def draw_clock(self, p, y):
+        now, r = self.data["now"], DIAL / 2
+        p.save()
+        p.translate(WIDTH / 2, y + r)
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1.5))
+        p.setBrush(QColor(255, 255, 255, 12))
+        p.drawEllipse(QPointF(0, 0), r - 1, r - 1)
+        for i in range(60):
+            hour = i % 5 == 0
+            p.setPen(QPen(TEXT if hour else FAINT, 2 if hour else 1, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(0, -r + 5), QPointF(0, -r + (10 if hour else 7)))
+            p.rotate(6)
+        for n in range(1, 13):
+            a = math.radians(30 * n)
+            x, yy = (r - 20) * math.sin(a), -(r - 20) * math.cos(a)
+            self.put(p, yy - 10, 20, str(n), TEXT, self.f_dial, CENTER, x - 15, 30)
+        self.draw_hand(p, 30 * (now.hour % 12 + now.minute / 60), r * .50, 2.2)
+        self.draw_hand(p, 6 * now.minute, r * .76, 1.5)
+        self.box(p, QRectF(-3.5, -3.5, 7, 7), ACCENT, 3.5)
+        p.restore()
+        if not self.curtain.held():  # под замком этих значков нет
+            for key, icon, x, tip in (("theme", "\ue790", 8, self.theme_tip()),
+                                      ("quit", "\ue711", WIDTH - 28, "Закрыть виджет")):
+                rect = QRectF(x, 8, 20, 20)
+                self.put(p, rect.y(), rect.height(), icon,
+                         TEXT if self.hover == key else QColor(255, 255, 255, 50),
+                         self.f_arrow, CENTER, rect.x(), rect.width())
+                self.hits.append((rect, key, tip))
+        self.hits.append((QRectF((WIDTH - DIAL) / 2, y, DIAL, DIAL), "clock",
+                          f"{DAYS[now.weekday()]}, {now.day} {MONTHS_GEN[now.month - 1]} {now.year}"))
+        return y + DIAL + 24
+
+    @staticmethod
+    def draw_hand(p, angle, length, half):
+        """Гладкая стрелка: чуть сужается к концу, углы скруглены обводкой."""
+        p.save()
+        p.rotate(angle)
+        tip = half * .45
+        shape = QPolygonF([QPointF(-tip, -length), QPointF(tip, -length),
+                           QPointF(half, 9), QPointF(-half, 9)])
+        for color, width in (HALO, 4.5), (TEXT, 2):  # ореол отделяет стрелку от цифр
+            p.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(color)
+            p.drawPolygon(shape)
+        p.restore()
+
+    def draw_calendar(self, p, y):
+        year, month = self.shown_month()
+        title = QRectF(PAD + 30, y, INNER - 60, 20)
+        now = self.data["now"]
+        if self.month:  # у чужого месяца нет «сегодня», поэтому месяц с годом: 01.2027
+            number, name = f"{month:02}.{year}", MONTHS[month - 1]
+        else:
+            number, name = f"{now.day:02}.{month:02}", f"{MONTHS[month - 1]} {year}"
+        p.setFont(self.f_head)
+        nw = p.fontMetrics().horizontalAdvance(number)
+        x = (WIDTH - nw - 8 - p.fontMetrics().horizontalAdvance(name)) / 2
+        self.put(p, y, 20, number, ACCENT, self.f_head, x=x, w=nw + 4)
+        self.put(p, y, 20, name, ACCENT if self.hover == "today" else TEXT, self.f_head,
+                 x=x + nw + 8)
+        if self.month:
+            self.hits.append((title, "today", "Вернуться к текущему месяцу"))
+        for key, icon, x, tip in (("prev", "\ue76b", PAD, "Предыдущий месяц"),
+                                  ("next", "\ue76c", WIDTH - PAD - 30, "Следующий месяц")):
+            self.put(p, y, 20, icon, ACCENT if self.hover == key else DIM, self.f_arrow,
+                     CENTER, x, 30)
+            self.hits.append((QRectF(x, y - 2, 30, 24), key, tip))
+        y += 24
+        cw = INNER / 7
+        for i, n in enumerate("Пн Вт Ср Чт Пт Сб Вс".split()):
+            self.put(p, y, ROW, n, DIM, self.f_text, CENTER, PAD + i * cw, cw)
+        y += ROW
+        today = self.data["now"].date()
+        for i, day in enumerate(self.calendar_days()):
+            x, yy = PAD + i % 7 * cw, y + i // 7 * ROW
+            if day == today:
+                self.box(p, QRectF(x + 3, yy, cw - 6, ROW), ACCENT, 4)
+            color = ON_ACCENT if day == today else FAINT if day.month != month else \
+                ACCENT if i % 7 > 4 else TEXT
+            self.put(p, yy, ROW, str(day.day), color, self.f_text, CENTER, x, cw)
+        return y + 6 * ROW + GAP + 3
+
+    def draw_cpu(self, p, y):
+        d = self.data
+        freq = f"{num(d['freq'] / 1000)} ГГц  ·  " if d["freq"] else ""
+        y = self.head(p, y, "Процессор", f"{freq}{num(d['cpu'])}%", d["cpu"],
+                      level(d["cpu"], CPU_LOAD))
+        self.rows(p, y, d["cpu_top"][:self.cpu_n])
+        return y + ROW * self.cpu_n + GAP
+
+    def draw_memory(self, p, y):
+        d = self.data
+        used, size = d["mem"]
+        pct = 100 * used / size
+        y = self.head(p, y, "Память", f"{num(used / 2**30)} / {size / 2**30:.0f} ГБ", pct,
+                      level(pct, MEM_LOAD))
+        self.rows(p, y, d["mem_top"][:self.mem_n])
+        return y + ROW * self.mem_n + GAP
+
+    def draw_storage(self, p, y):
+        d = self.data
+        page_used, page_size = d["pagefile"]
+        page = f"{fmt_mb(page_used)} / {page_size / 2**30:.0f} ГБ" if page_size else "выключен"
+        items, title = [], "Диски"
+        if self.shows("page"):
+            items += [("Сжатая память", fmt_mb(d["compressed"])), ("Файл подкачки", page)]
+            title = "Подкачка и диски" if self.shows("disks") else "Подкачка"
+
+        def low(disk):
+            _, free, total = disk
+            return free < DISK_LOW[1] or (free < DISK_LOW[0] and free < total / 10)
+
+        # Влезли не все: сначала те, где кончается место, но по-прежнему в порядке букв
+        shown = sorted(sorted(d["disks"], key=low, reverse=True)[:self.disk_n])
+        extra = len(d["disks"]) - len(shown)
+        for disk in shown:
+            name, free, total = disk
+            a, b = fmt_disk(free), fmt_disk(total)
+            short = a[:-3] if a[-2:] == b[-2:] else a  # 33 / 345 ГБ, но 151 ГБ / 1,8 ТБ
+            items.append((f"Диск {name}:", f"{short} / {b}", int(low(disk)),
+                          f"Свободно {a} из {b} ({100 * free / total:.0f}%)"))
+        y = self.head(p, y, title, f"ещё {extra}" if extra and self.disk_n else "")
+        return self.rows(p, y, items) + GAP
+
+    def draw_gpu(self, p, y):
+        g = self.data["gpu"]
+        if not g:
+            return self.rows(p, self.head(p, y, "Видеокарта", ""), [("нет данных", "")]) + GAP
+        t, util = g["temp"], g["util"] or 0
+        lvl = level(t or 0, GPU_TEMP)
+
+        def val(x, unit):
+            return "—" if x is None else f"{x}{unit}"
+
+        vram = "—" if g["used"] is None else \
+            f"{num(g['used'] / 2**30)} / {g['total'] / 2**30:.0f} ГБ"
+        if self.gpu.other:
+            y = self.head(p, y, self.gpu.name, val(g["util"], "%"), util)
+            return self.rows(p, y, [("Видеопамять", vram)]) + GAP
+        y = self.head(p, y, self.gpu.name, val(t, " °C"), util, 0, lvl, 3,
+                      TEXT if t is None else LEVELS[lvl])
+        return self.rows(p, y, [
+            ("Загрузка", val(g["util"], "%")), ("Видеопамять", vram),
+            ("Питание / вентилятор", f"{val(g['power'], ' Вт')} / {val(g['fan'], '%')}")]) + GAP
+
+    def draw_net(self, p, y):
+        ready, ping, ip = self.data["net"]
+        offline = ready and ping is None
+        value = "…" if not ready else "нет" if offline else f"есть  ·  {ping or '<1'} мс"
+        y = self.head(p, y, "Интернет", value, alert=2 if offline else 0, rows=1,
+                      value_color=LEVELS[2] if offline else LEVELS[0] if ready else DIM)
+        return self.rows(p, y, [("Локальный IP", ip or ("нет сети" if ready else "…"))]) + GAP
+
+    def draw_volume(self, p, y):
+        vol = self.data["volume"]
+        if vol is None:
+            return y
+        p.setPen(QPen(LINE, 1))
+        p.drawLine(PAD, y, WIDTH - PAD, y)
+        value, muted = vol
+        y += 9
+        self.put(p, y, 26, "\ue74f" if muted else "\ue767",
+                 LEVELS[2] if muted else ACCENT if self.hover == "mute" else TEXT,
+                 self.f_icon, x=PAD, w=24)
+        self.hits.append((QRectF(PAD - 4, y, 28, 26), "mute",
+                          "Включить звук" if muted else "Выключить звук"))
+        x, w = self.slider()
+        self.box(p, QRectF(x, y + 11, w, 4), LINE, 2)
+        if value > 0:
+            self.box(p, QRectF(x, y + 11, w * value, 4), DIM if muted else LEVELS[0], 2)
+        r = 7 if "volume" in (self.hover, self.pressed) else 6
+        self.box(p, QRectF(x + w * value - r, y + 13 - r, 2 * r, 2 * r), TEXT, r)
+        self.put(p, y, 26, f"{value * 100:.0f}%", DIM if muted else TEXT, self.f_text, RIGHT)
+        self.hits.append((QRectF(x - 8, y, w + 16, 26), "volume", ""))
+        return y + 35
+
+    @staticmethod
+    def slider():
+        return PAD + 34, INNER - 34 - 42
+
+    def draw_buttons(self, p, y):
+        shown = [b for b in BUTTONS if self.shows("buttons") and self.shows(b[0])]
+        if not shown:
+            return y
+        p.setPen(QPen(LINE, 1))
+        p.drawLine(PAD, y, WIDTH - PAD, y)
+        y += 11
+        if self.armed:
+            # «Да» слева, подальше от самих кнопок: двойной щелчок ничего не перезагрузит
+            for key, label, x in (("yes", "Да", PAD), ("no", "Нет", WIDTH - PAD - 48)):
+                rect = QRectF(x, y, 48, 32)
+                color = LEVELS[2] if key == "yes" else QColor(255, 255, 255, 30)
+                if self.hover == key:
+                    color = color.lighter(115) if key == "yes" else QColor(255, 255, 255, 60)
+                self.box(p, rect, color, 6)
+                self.put(p, y, 32, label, TEXT, self.f_head, CENTER, x, 48)
+                self.hits.append((rect, key, ""))
+            self.put(p, y, 32, "Перезагрузить?", TEXT, self.f_text, CENTER, PAD + 50, INNER - 100)
+            return y + 32
+        gap, count = 6, len(BUTTONS)
+        w = (INNER - (count - 1) * gap) / count  # размер один, сколько бы кнопок ни осталось
+        left = (WIDTH - len(shown) * (w + gap) + gap) / 2
+        for i, (key, icon, tip) in enumerate(shown):
+            rect = QRectF(left + i * (w + gap), y, w, 32)
+            hot = self.hover == key
+            on = key == "curtain" and self.curtain.isVisible()
+            self.box(p, rect, ACCENT if on else QColor(255, 255, 255, 45 if hot else 16), 6)
+            self.put(p, y, 32, icon, LEVELS[2] if hot and key == "restart"
+                     else ON_ACCENT if on else TEXT,
+                     self.f_icon, CENTER, rect.x(), w)
+            self.hits.append((rect, key, tip))
+        return y + 32
+
+    # --- мышь ---------------------------------------------------------------
+    def hit(self, pos):
+        pos = pos / self.k
+        for rect, key, tip in self.hits:
+            if rect.contains(pos):
+                return key, tip
+        return None, ""
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            tip = self.hit(QPointF(e.pos()))[1]
+            if tip:
+                QToolTip.showText(e.globalPos(), tip, self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(e)
+
+    def set_hover(self, key):
+        if key == "clock" or (key == "curtain" and self.curtain.held()):
+            key = None  # ничем не выдаёт, что здесь можно нажать
+        if key != self.hover:
+            self.hover = key
+            self.setCursor(Qt.PointingHandCursor if key else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, _):
+        self.set_hover(None)
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        self.pressed = self.hit(e.position())[0]
+        if self.pressed == "volume":
+            self.drag_volume(e.position().x())
+            return
+        self.press_at, self.moved = e.globalPosition().toPoint(), False
+        self.grip = self.press_at - self.pos()
+
+    def mouseMoveEvent(self, e):
+        if self.pressed == "volume":
+            self.drag_volume(e.position().x())
+        elif self.grip is None:
+            self.set_hover(self.hit(e.position())[0])
+        else:
+            at = e.globalPosition().toPoint()
+            if self.moved or (at - self.press_at).manhattanLength() > 4:
+                if not self.moved and self.base == FROSTED:
+                    frost(int(self.winId()), BLUR)  # матовое стекло в движении тормозит
+                self.moved = True
+                self.move(at - self.grip)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        key, self.pressed, self.grip = self.pressed, None, None
+        if key == "volume":
+            self.update()
+        elif self.moved:
+            self.moved = False
+            self.drop()
+            self.dress()
+        elif key and key == self.hit(e.position())[0]:
+            self.click(key)
+
+    def mouseDoubleClickEvent(self, e):
+        """Двойной щелчок по часам запирает и отпирает открытую шторку."""
+        if e.button() != Qt.LeftButton or self.hit(e.position())[0] != "clock":
+            self.mousePressEvent(e)
+        elif self.curtain.isVisible():
+            self.curtain.toggle_lock()
+
+    def wheelEvent(self, e):
+        if self.hit(e.position())[0] in ("volume", "mute") and self.data["volume"]:
+            self.set_volume(self.data["volume"][0] + e.angleDelta().y() / 120 * .02)
+        elif self.hit(e.position())[0] == "theme" and e.angleDelta().y():
+            self.next_theme(-1 if e.angleDelta().y() > 0 else 1)
+
+    def drag_volume(self, mouse_x):
+        x, w = self.slider()
+        self.set_volume((mouse_x / self.k - x) / w)
+
+    def set_volume(self, value):
+        if self.data["volume"] is None:  # устройство отключили прямо во время движения
+            return
+        value = min(1.0, max(0.0, value))
+        muted = self.data["volume"][1]
+        if muted and value > 0:
+            self.audio.mute(False)
+            muted = False
+        self.audio.set(value)
+        self.data["volume"] = value, muted
+        self.update()
+
+    def click(self, key):
+        if key == "clock" or (key in ("curtain", "quit", "theme") and self.curtain.held()):
+            return  # у часов есть только двойной щелчок
+        if key in ("prev", "next"):
+            self.flip_month(1 if key == "next" else -1)
+        elif key == "today":
+            self.month = None
+        elif key == "mute":
+            self.audio.mute(not self.data["volume"][1])
+            self.data["volume"] = self.audio.read()
+            self.fit()
+        elif key == "curtain":
+            self.toggle_curtain()
+        elif key == "quit":
+            self.leave()
+        elif key == "theme":
+            self.next_theme(1)
+        elif key == "restart":
+            self.armed = key
+            self.arm_timer.start()
+        elif key in ("yes", "no"):
+            what = self.armed
+            self.disarm()
+            if key == "yes" and what:
+                self.sampler.norms.save()
+                self.run(what)
+        elif key == "steam":
+            self.open_steam()
+        else:
+            self.run(key)
+        self.update()
+
+    def theme_tip(self):
+        i = [t[0] for t in THEMES].index(self.cfg["theme"])
+        return f"Тема: {self.cfg['theme']} ({i + 1} из {len(THEMES)})"
+
+    def set_theme(self, name):
+        self.cfg["theme"] = use_theme(name)
+        self.save()
+        self.dress()
+        self.curtain.update()
+        self.curtain.strip.update()
+
+    def swatch(self, back, accent):
+        """Образец темы для меню: её фон и акцент."""
+        image = QPixmap(32, 32)
+        image.fill(Qt.transparent)
+        p = QPainter(image)
+        p.setRenderHint(QPainter.Antialiasing)
+        self.box(p, QRectF(1, 1, 30, 30), QColor(back), 7)
+        self.box(p, QRectF(9, 9, 14, 14), QColor(accent), 7)
+        p.end()
+        return QIcon(image)
+
+    def next_theme(self, step):
+        names = [t[0] for t in THEMES]
+        i = (names.index(self.cfg["theme"]) + step) % len(names)
+        self.set_theme(names[i])
+        if self.isVisible():
+            QToolTip.showText(self.mapToGlobal(QPoint(8, 30)), self.theme_tip(), self)
+
+    # --- запуск программ ----------------------------------------------------
+    @staticmethod
+    def ask(title, why):
+        """Окно с ошибкой. Без родителя: иначе оно вытащило бы виджет поверх программ."""
+        box = QMessageBox(QMessageBox.Warning, title, why)
+        box.setTextFormat(Qt.PlainText)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        return box
+
+    def run(self, what):
+        try:
+            run_action(what)
+        except OSError as e:
+            if e.winerror != 1223:  # 1223: человек сам отказался в окне Windows
+                name = next(tip for key, _, tip in BUTTONS if key == what)
+                self.ask("Не открылось", f"{name}: Windows не смогла это выполнить.\n\n"
+                                         f"{e.strerror}").exec()
+
+    def open_steam(self):
+        given = self.cfg["steam"]
+        path = Path(given) if given else find_steam()
+        if path and path.is_file():
+            try:
+                os.startfile(str(path), "open",
+                             STEAM_ARGS if path.stem.lower() == "steam" else "")
+                return
+            except OSError as e:
+                if e.winerror == 1223:
+                    return
+                why = f"Файл есть, но не запускается:\n{path}\n\n{e.strerror}"
+        elif given:
+            why = f"По указанному пути ничего нет:\n{given}\n\n" \
+                  "Возможно, Steam перенесли или удалили."
+        else:
+            why = "Steam на этом компьютере не найден.\n\n" \
+                  "Если он установлен, укажите файл steam.exe."
+        box, pick, auto = self.ask("Steam не открылся", why), None, None
+        if not self.curtain.held():  # под замком выбор файла показал бы личные папки
+            pick = box.addButton("Указать путь…", QMessageBox.AcceptRole)
+            if given and find_steam():
+                auto = box.addButton("Найти автоматически", QMessageBox.AcceptRole)
+        box.addButton("Закрыть", QMessageBox.RejectRole)
+        box.exec()
+        chosen = box.clickedButton()
+        if pick and chosen == pick:
+            if self.pick_steam():
+                self.open_steam()
+        elif auto and chosen == auto:
+            self.set_steam(None)
+            self.open_steam()
+
+    def set_steam(self, path):
+        self.cfg["steam"] = path
+        self.save()
+
+    def pick_steam(self):
+        """Выбор файла; True, если выбрали."""
+        now = self.cfg["steam"] or find_steam() or os.environ.get("ProgramFiles(x86)", "")
+        path = QFileDialog.getOpenFileName(None, "Где находится Steam", str(now),
+                                           "Программы и ярлыки (*.exe *.lnk)")[0]
+        if path:
+            self.set_steam(str(Path(path)))
+        return bool(path)
+
+    def leave(self):
+        QApplication.quit()
+
+    def disarm(self):
+        self.arm_timer.stop()
+        self.armed = None
+        self.update()
+
+    # --- меню ---------------------------------------------------------------
+    def set_interval(self, secs):
+        self.cfg["interval"] = secs
+        self.timer.start(secs * 1000)
+        self.save()
+
+    def contextMenuEvent(self, e):
+        if self.curtain.held():
+            return  # отсюда можно закрыть виджет вместе со шторкой
+        menu = QMenu(self)
+        menu.addAction("Закрепить на месте", self.pin)
+        menu.addAction("Сделать это место постоянным", self.make_home).setEnabled(bool(self.away))
+        menu.addSeparator()
+
+        def check(title, on, fn):
+            a = menu.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(on)
+            a.triggered.connect(fn)
+
+        blocks = StayMenu("Блоки", menu)
+        menu.addMenu(blocks)
+        toggles = {}
+        for key, title in BLOCKS:
+            a = toggles[key] = blocks.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(self.shows(key))
+            a.toggled.connect(lambda on, key=key: self.set_block(key, on))
+        blocks.addSeparator()
+        height, tops = QActionGroup(blocks), []
+        for title, compact in (("На всю высоту: больше программ", False),
+                               ("Уменьшать виджет", True)):
+            a = blocks.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(compact == self.cfg["compact"])
+            a.triggered.connect(lambda _=False, c=compact: self.set_compact(c))
+            height.addAction(a)
+            if compact:
+                small = a
+        for block, title in ("cpu", "процессор"), ("memory", "память"):
+            top = StayMenu(f"Программ в списке: {title}", blocks)
+            blocks.addMenu(top).setEnabled(self.cfg["compact"])
+            small.toggled.connect(top.menuAction().setEnabled)
+            group = QActionGroup(top)
+            for n in TOP_CHOICE:
+                a = top.addAction(str(n) if n else "Только общая загрузка")
+                a.setCheckable(True)
+                a.setChecked(n == self.cfg["top_" + block])
+                a.triggered.connect(lambda _=False, b=block, n=n: self.set_top(b, n))
+                group.addAction(a)
+
+        buttons = StayMenu("Кнопки внизу", menu)
+        menu.addMenu(buttons).setEnabled(self.shows("buttons"))
+        toggles["buttons"].toggled.connect(buttons.menuAction().setEnabled)
+        for key, _, tip in BUTTONS:
+            a = buttons.addAction(tip.split(":")[0])
+            a.setCheckable(True)
+            a.setChecked(self.shows(key))
+            a.toggled.connect(lambda on, key=key: self.set_block(key, on))
+
+        themes = StayMenu("Цвет", menu)
+        menu.addMenu(themes)
+        colors = QActionGroup(themes)
+        for name, back, accent in THEMES:
+            a = themes.addAction(self.swatch(back, accent), name)
+            a.setCheckable(True)
+            a.setChecked(name == self.cfg["theme"])
+            a.triggered.connect(lambda _=False, name=name: self.set_theme(name))
+            colors.addAction(a)
+
+        speed = menu.addMenu("Обновлять каждые")
+        group = QActionGroup(speed)
+        for s in (1, 2, 5, 10):
+            a = speed.addAction(f"{s} с")
+            a.setCheckable(True)
+            a.setChecked(s == self.cfg["interval"])
+            a.triggered.connect(lambda _=False, s=s: self.set_interval(s))
+            group.addAction(a)
+        steam, path = menu.addMenu("Steam"), self.cfg["steam"] or find_steam()
+        steam.addAction(str(path or "не найден")).setEnabled(False)
+        steam.addAction("Указать путь…", self.pick_steam)
+        a = steam.addAction("Находить автоматически", lambda: self.set_steam(None))
+        a.setCheckable(True)
+        a.setChecked(not self.cfg["steam"])
+        check("Запускать вместе с Windows", autostart_on(), set_autostart)
+        menu.addSeparator()
+        menu.addAction("Закрыть виджет", self.leave)
+        menu.exec(e.globalPos())
+        menu.deleteLater()
+
+
+# --- запуск -------------------------------------------------------------------
+def autostart_on():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, RUN_NAME)[0])
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            exe = Path(sys.executable).with_name("pythonw.exe")
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ,
+                              f'"{exe}" "{Path(__file__).resolve()}"')
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def heal_autostart():
+    """Папку виджета перенесли: автозапуск указывает на старое место, где его уже нет."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            paths = winreg.QueryValueEx(k, RUN_NAME)[0].split('"')[1::2]
+        if not all(Path(x).is_file() for x in paths):
+            set_autostart(True)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    mutex = kernel32.CreateMutexW(None, False, "DesktopWidget_single_instance")
+    if C.get_last_error() == 183:  # уже запущен
+        sys.exit()
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    # python из .venv - это пара процессов: маленький загрузчик и сам виджет
+    pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
+    try:
+        PID_FILE.write_text(" ".join(map(str, pids)))
+    except OSError:  # папка только для чтения
+        pass
+    heal_autostart()
+    w = Widget()
+    app.aboutToQuit.connect(w.sampler.norms.save)
+    w.show()
+    code = app.exec()
+    if PID_FILE.exists() and PID_FILE.read_text().split()[0] == str(os.getpid()):
+        PID_FILE.unlink()
+    sys.exit(code)

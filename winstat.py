@@ -1,0 +1,276 @@
+"""Данные о процессах и памяти прямыми вызовами Windows, без WMI.
+
+Один вызов NtQuerySystemInformation отдаёт сразу все процессы, поэтому опрос
+почти ничего не стоит (в отличие от WMI, через который работают старые гаджеты).
+"""
+import ctypes as C
+import os
+import shutil
+import socket
+import time
+import uuid
+import winreg
+from collections import namedtuple
+from ctypes import wintypes as W
+
+Proc = namedtuple("Proc", "pid name cpu private ws")  # cpu: в единицах по 100 нс
+
+CPU_COUNT = os.cpu_count() or 1
+
+
+class _UStr(C.Structure):
+    _fields_ = [("Length", W.USHORT), ("MaximumLength", W.USHORT), ("Buffer", C.c_void_p)]
+
+
+class _SPI(C.Structure):
+    _fields_ = [
+        ("NextEntryOffset", W.ULONG), ("NumberOfThreads", W.ULONG),
+        ("WorkingSetPrivateSize", C.c_longlong), ("HardFaultCount", W.ULONG),
+        ("NumberOfThreadsHighWatermark", W.ULONG), ("CycleTime", C.c_ulonglong),
+        ("CreateTime", C.c_longlong), ("UserTime", C.c_longlong), ("KernelTime", C.c_longlong),
+        ("ImageName", _UStr), ("BasePriority", W.LONG),
+        ("UniqueProcessId", C.c_void_p), ("InheritedFrom", C.c_void_p),
+        ("HandleCount", W.ULONG), ("SessionId", W.ULONG), ("UniqueProcessKey", C.c_size_t),
+        ("PeakVirtualSize", C.c_size_t), ("VirtualSize", C.c_size_t), ("PageFaultCount", W.ULONG),
+        ("PeakWorkingSetSize", C.c_size_t), ("WorkingSetSize", C.c_size_t),
+    ]
+
+
+class _MemStatus(C.Structure):
+    _fields_ = [("dwLength", W.DWORD), ("dwMemoryLoad", W.DWORD)] + [
+        (n, C.c_ulonglong) for n in ("total", "avail", "tpf", "apf", "tv", "av", "aev")]
+
+
+_nt = C.WinDLL("ntdll").NtQuerySystemInformation
+_nt.argtypes = [W.ULONG, C.c_void_p, W.ULONG, C.POINTER(W.ULONG)]
+_nt.restype = C.c_ulong
+_k32 = C.WinDLL("kernel32", use_last_error=True)
+_buf = C.create_string_buffer(1 << 20)
+
+
+def processes():
+    """Список всех процессов, кроме «бездействия системы» (pid 0)."""
+    global _buf
+    need = W.ULONG()
+    while True:
+        st = _nt(5, _buf, len(_buf), C.byref(need))
+        if st == 0:
+            break
+        if st != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
+            raise OSError(f"NtQuerySystemInformation: 0x{st:08X}")
+        _buf = C.create_string_buffer(max(need.value, len(_buf)) + (1 << 18))
+    out, off = [], 0
+    while True:
+        p = _SPI.from_buffer(_buf, off)
+        pid = p.UniqueProcessId or 0
+        if pid:
+            n = p.ImageName
+            name = C.wstring_at(n.Buffer, n.Length // 2) if n.Buffer else "System"
+            out.append(Proc(pid, name, p.UserTime + p.KernelTime,
+                            p.WorkingSetPrivateSize, p.WorkingSetSize))
+        if not p.NextEntryOffset:
+            return out
+        off += p.NextEntryOffset
+
+
+def memory():
+    """(занято, всего) в байтах."""
+    m = _MemStatus(dwLength=C.sizeof(_MemStatus))
+    _k32.GlobalMemoryStatusEx(C.byref(m))
+    return m.total - m.avail, m.total
+
+
+def cpu_times():
+    """(бездействие, всего) в единицах по 100 нс, по всем ядрам."""
+    i, k, u = C.c_ulonglong(), C.c_ulonglong(), C.c_ulonglong()
+    _k32.GetSystemTimes(C.byref(i), C.byref(k), C.byref(u))
+    return i.value, k.value + u.value
+
+
+# --- файл подкачки, частота, диски, сеть ----------------------------------------
+def pagefile():
+    """(занято, всего) в байтах по всем файлам подкачки."""
+    buf, need = C.create_string_buffer(4096), W.ULONG()
+    if _nt(18, buf, len(buf), C.byref(need)) or not need.value:
+        return 0, 0
+    used = total = off = 0
+    while True:
+        nxt, size, in_use = (W.ULONG * 3).from_buffer(buf, off)
+        used, total = used + in_use * 4096, total + size * 4096
+        if not nxt:
+            return used, total
+        off += nxt
+
+
+class _PdhValue(C.Structure):
+    _fields_ = [("status", W.DWORD), ("value", C.c_double)]
+
+
+class CpuFreq:
+    """Текущая частота в МГц, тем же способом, что диспетчер задач."""
+
+    def __init__(self):
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            self.base = winreg.QueryValueEx(k, "~MHz")[0]
+        self.pdh, self.query, self.counter = C.WinDLL("pdh"), W.HANDLE(), W.HANDLE()
+        self.pdh.PdhOpenQueryW(None, None, C.byref(self.query))
+        self.pdh.PdhAddEnglishCounterW(
+            self.query, C.c_wchar_p(r"\Processor Information(_Total)\% Processor Performance"),
+            None, C.byref(self.counter))
+        self.pdh.PdhCollectQueryData(self.query)
+
+    def read(self):
+        v = _PdhValue()
+        self.pdh.PdhCollectQueryData(self.query)
+        # 0x8200: дробное число без обрезки до 100%, иначе не видно турбо-частоту
+        bad = self.pdh.PdhGetFormattedCounterValue(self.counter, 0x8200, None, C.byref(v))
+        return None if bad or not v.value else self.base * v.value / 100
+
+
+class _AdapterDesc(C.Structure):
+    _fields_ = [("name", W.WCHAR * 128), ("vendor", W.UINT), ("device", W.UINT),
+                ("subsys", W.UINT), ("revision", W.UINT), ("dedicated", C.c_size_t),
+                ("system", C.c_size_t), ("shared", C.c_size_t), ("luid_low", W.DWORD),
+                ("luid_high", W.LONG), ("flags", W.UINT)]
+
+
+def video_card():
+    """Описание основной видеокарты от Windows или None."""
+    def call(obj, index, *args):
+        table = C.cast(obj, C.POINTER(C.POINTER(C.c_void_p))).contents
+        return C.WINFUNCTYPE(C.c_ulong, C.c_void_p, *(type(x) for x in args))(table[index])(
+            obj, *args)
+
+    iid = C.create_string_buffer(
+        uuid.UUID("770aae78-f26f-4dba-a829-253c83d1b387").bytes_le, 16)  # IDXGIFactory1
+    factory = C.c_void_p()
+    try:
+        if C.WinDLL("dxgi").CreateDXGIFactory1(iid, C.byref(factory)) or not factory:
+            return None
+    except (OSError, AttributeError):
+        return None
+    try:
+        for i in range(16):
+            card, desc = C.c_void_p(), _AdapterDesc()
+            if call(factory, 12, W.UINT(i), C.c_void_p(C.addressof(card))):  # EnumAdapters1
+                return None
+            failed = call(card, 10, C.c_void_p(C.addressof(desc)))  # GetDesc1
+            call(card, 2)
+            if not failed and not desc.flags & 2:  # 2: программная, не настоящая
+                return desc
+        return None
+    finally:
+        call(factory, 2)
+
+
+class _PdhItem(C.Structure):
+    _fields_ = [("name", W.LPWSTR), ("value", _PdhValue)]
+
+
+class CardCounters:
+    """Загрузка и память любой видеокарты, те же счётчики, что у диспетчера задач."""
+
+    def __init__(self, card):
+        self.card = card
+        self.luid = f"luid_0x{card.luid_high & 0xFFFFFFFF:08x}_0x{card.luid_low:08x}_"
+        # у встроенной своей памяти почти нет, она берёт общую с процессором
+        self.own = card.dedicated >= 2 * 2**30
+        self.total = card.dedicated if self.own else card.dedicated + card.shared
+        self.pdh, self.query = C.WinDLL("pdh"), W.HANDLE()
+        self.pdh.PdhOpenQueryW(None, None, C.byref(self.query))
+        self.load = self._add(r"\GPU Engine(*)\Utilization Percentage")
+        self.memory = [self._add(r"\GPU Adapter Memory(*)\Dedicated Usage")]
+        if not self.own:
+            self.memory.append(self._add(r"\GPU Adapter Memory(*)\Shared Usage"))
+        self.pdh.PdhCollectQueryData(self.query)
+
+    def _add(self, path):
+        counter = W.HANDLE()
+        self.pdh.PdhAddEnglishCounterW(self.query, C.c_wchar_p(path), None, C.byref(counter))
+        return counter
+
+    def _values(self, counter):
+        """[(имя, значение)] этой видеокарты; None, если счётчик не работает."""
+        size, count = W.DWORD(), W.DWORD()
+        args = counter, 0x8200, C.byref(size), C.byref(count)
+        buf = None
+        for _ in range(3):  # между двумя вызовами программ могло стать больше
+            st = self.pdh.PdhGetFormattedCounterArrayW(*args, buf) & 0xFFFFFFFF
+            if st != 0x800007D2:  # PDH_MORE_DATA
+                break
+            buf = C.create_string_buffer(size.value)
+        if st or buf is None:
+            return None
+        items = (_PdhItem * count.value).from_buffer(buf)
+        return [(x.name.lower(), x.value.value) for x in items
+                if x.value.status in (0, 1) and self.luid in x.name.lower() + "_"]
+
+    def read(self):
+        """(загрузка в % или None, занято памяти в байтах или None)"""
+        self.pdh.PdhCollectQueryData(self.query)
+        engines = {}
+        for name, value in self._values(self.load) or ():
+            key = name[name.index("luid_"):]  # без номера программы: складываем всех вместе
+            engines[key] = engines.get(key, 0) + value
+        parts = [self._values(c) for c in self.memory]
+        used = None if any(not x for x in parts) else sum(v for x in parts for _, v in x)
+        return (min(100, round(max(engines.values()))) if engines else None,
+                None if used is None else int(used))
+
+
+def disks():
+    """[(буква, свободно, всего)] для несъёмных дисков."""
+    out, mask = [], _k32.GetLogicalDrives()
+    for i in range(26):
+        root = f"{chr(65 + i)}:\\"
+        if mask >> i & 1 and _k32.GetDriveTypeW(C.c_wchar_p(root)) == 3:
+            try:
+                u = shutil.disk_usage(root)
+            except OSError:
+                continue
+            if u.total:
+                out.append((root[0], u.free, u.total))
+    return out
+
+
+_ip = C.WinDLL("iphlpapi")
+_ip.IcmpCreateFile.restype = W.HANDLE
+_ip.IcmpCloseHandle.argtypes = [W.HANDLE]
+_ip.IcmpSendEcho.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.WORD, C.c_void_p,
+                             C.c_void_p, W.DWORD, W.DWORD]
+
+
+def ping(hosts=("1.1.1.1", "8.8.8.8"), timeout=1500):
+    """Время ответа в мс от первого ответившего адреса или None.
+
+    В рабочих сетях пинг часто запрещён, поэтому без ответа пробуем обычное соединение."""
+    h = _ip.IcmpCreateFile()
+    try:
+        for host in hosts:
+            reply = C.create_string_buffer(256)
+            addr = int.from_bytes(socket.inet_aton(host), "little")
+            if _ip.IcmpSendEcho(h, addr, b"widget", 6, None, reply, len(reply), timeout):
+                status, rtt = (W.ULONG * 2).from_buffer(reply, 4)
+                if status == 0:
+                    return rtt
+    finally:
+        _ip.IcmpCloseHandle(h)
+    for host in hosts:
+        start = time.perf_counter()
+        try:
+            with socket.create_connection((host, 443), timeout / 1000):
+                return round(1000 * (time.perf_counter() - start))
+        except OSError:
+            continue
+    return None
+
+
+def local_ip():
+    """Адрес этого ПК в сети. Сам запрос ничего в сеть не отправляет."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("1.1.1.1", 53))
+            return s.getsockname()[0]
+        except OSError:
+            return None

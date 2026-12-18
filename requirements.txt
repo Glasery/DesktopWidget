@@ -1,0 +1,2 @@
+PySide6_Essentials==6.12.1
+nvidia-ml-py==13.620.70
