@@ -267,24 +267,37 @@ class Gpu:
     def connect(self):
         self.retry = time.monotonic() + 30
         if pynvml:
+            initialized = False
             try:
                 pynvml.nvmlInit()
+                initialized = True
                 dev = pynvml.nvmlDeviceGetHandleByIndex(0)
                 name = pynvml.nvmlDeviceGetName(dev)
                 self.name = name.replace("NVIDIA ", "").replace("GeForce ", "")
                 self.dev = dev
                 return
             except pynvml.NVMLError:
-                pass
+                if initialized:
+                    self.disconnect()
         card = winstat.video_card()
         if card and card.vendor != 0x10DE:  # у NVIDIA просто ещё не готов драйвер
             self.name = " ".join(re.sub(r"\((R|TM|C)\)", " ", card.name, flags=re.I).split())
             self.other = winstat.CardCounters(card)
 
+    def disconnect(self):
+        self.dev = None
+        self.retry = time.monotonic() + 30
+        try:
+            pynvml.nvmlShutdown()
+        except pynvml.NVMLError:
+            pass
+
     def _get(self, fn, *args):
         try:
             return fn(self.dev, *args)
-        except pynvml.NVMLError:
+        except pynvml.NVMLError as e:
+            if e.value in (pynvml.NVML_ERROR_GPU_IS_LOST, pynvml.NVML_ERROR_UNINITIALIZED):
+                raise
             return None
 
     def read(self):
@@ -296,6 +309,13 @@ class Gpu:
             self.connect()  # при входе в Windows драйвер мог быть ещё не готов
         if not self.dev:
             return None
+        try:
+            return self.read_nvidia()
+        except pynvml.NVMLError:
+            self.disconnect()
+            return None
+
+    def read_nvidia(self):
         util = self._get(pynvml.nvmlDeviceGetUtilizationRates)
         mem = self._get(pynvml.nvmlDeviceGetMemoryInfo)
         power = self._get(pynvml.nvmlDeviceGetPowerUsage)
