@@ -2179,7 +2179,7 @@ if __name__ == "__main__":
         from tempfile import TemporaryDirectory
 
         plugin = Path(sys._MEIPASS) / "PySide6/plugins/platforms/qwindows.dll"
-        if not plugin.is_file() or pynvml is None or HERE != Path(sys.executable).parent:
+        if not plugin.is_file() or pynvml is None or not HERE.samefile(Path(sys.executable).parent):
             sys.exit(1)
         with TemporaryDirectory() as temp:
             CONFIG, NORMS = Path(temp) / "config.json", Path(temp) / "norms.json"
