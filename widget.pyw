@@ -335,17 +335,24 @@ class Sampler:
         used, size = winstat.memory()
         cpu_flags, mem_flags = self.norms.update(dt, cpu, mem, size)
 
-        def top(values, flags, fmt):
-            names = sorted(values, key=values.get, reverse=True)[:TOP_MAX]
+        def top(names, values, flags, fmt):
             return [(n, fmt(values[n]), *flags.get(n, (0, ""))) for n in names]
+
+        # Готовим строки один раз при первой отрисовке блока после замера.
+        def cpu_rows():
+            names = sorted(cpu, key=cpu.get, reverse=True)[:TOP_MAX]
+            return top(names, cpu, cpu_flags, lambda v: num(v) + "%"), [round(cpu[n], 1) for n in names]
+
+        def memory_rows():
+            names = sorted(mem, key=mem.get, reverse=True)[:TOP_MAX]
+            return top(names, mem, mem_flags, fmt_mb)
 
         return {
             "cpu": 0.0 if d_total == math.inf else max(0.0, 100 * (1 - d_idle / d_total)),
             "freq": self.freq.read(),
-            "cpu_top": top(cpu, cpu_flags, lambda v: num(v) + "%"),
-            "cpu_parts": sorted((round(v, 1) for v in cpu.values()), reverse=True)[:TOP_MAX],
+            "cpu_rows": cpu_rows,
             "mem": (used, size),
-            "mem_top": top(mem, mem_flags, fmt_mb),
+            "memory_rows": memory_rows,
             "compressed": compressed,
             "pagefile": winstat.pagefile(),
         }
@@ -1370,6 +1377,8 @@ class Widget(QWidget):
                 now = num(d["now_cores"][i], 0) if d["now_cores"] else "—"
                 self.hits.append((spot, None, tr("Логическое ядро {}: {}%").format(i + 1, now)))
             y = spots[-1].bottom() + 7
+        if "cpu_rows" in d:
+            d["cpu_top"], d["cpu_parts"] = d.pop("cpu_rows")()
         y = self.rows(p, y, d["cpu_top"][:self.cpu_n])
         if self.cpu_n and self.cfg["rest"]:
             # программа, которая закрылась между опросами, есть только в общей нагрузке
@@ -1382,6 +1391,8 @@ class Widget(QWidget):
 
     def draw_memory(self, p, y):
         d = self.data
+        if "memory_rows" in d:
+            d["mem_top"] = d.pop("memory_rows")()
         used, size = d["mem"]
         pct = 100 * used / size
         y = self.head(p, y, tr("Память"),
