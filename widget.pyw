@@ -76,6 +76,7 @@ LINE = QColor(255, 255, 255, 28)
 TEXT, DIM = QColor(232, 234, 237), QColor(150, 156, 165)
 FAINT = QColor(255, 255, 255, 75)
 LEVELS = QColor(120, 200, 120), QColor(240, 180, 70), QColor(240, 95, 85)
+SECTION, SECTION_GAP = 10, 2  # полоски секциями, как индикатор уровня у магнитофона
 TINTS = None, QColor(240, 180, 70, 45), QColor(240, 95, 85, 70)
 LEFT, CENTER, RIGHT = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
 
@@ -309,7 +310,9 @@ class Sampler:
     def read(self):
         procs, at = winstat.processes(), time.monotonic()
         idle, total = winstat.cpu_times()
-        d_idle, d_total = idle - self.times[0], max(total - self.times[1], 1)
+        d_idle, d_total = idle - self.times[0], total - self.times[1]
+        if d_total < winstat.CPU_COUNT * 500_000:  # прошло меньше 50 мс: проценты были бы любыми
+            d_idle = d_total = math.inf
         dt, self.times, self.at = at - self.at, (idle, total), at
         cpu, mem = defaultdict(float), defaultdict(int)
         compressed = 0
@@ -331,7 +334,7 @@ class Sampler:
             return [(n, fmt(values[n]), *flags.get(n, (0, ""))) for n in names]
 
         return {
-            "cpu": max(0.0, 100 * (1 - d_idle / d_total)),
+            "cpu": 0.0 if d_total == math.inf else max(0.0, 100 * (1 - d_idle / d_total)),
             "freq": self.freq.read(),
             "cpu_top": top(cpu, cpu_flags, lambda v: num(v) + "%"),
             "mem": (used, size),
@@ -801,7 +804,7 @@ class Widget(QWidget):
                     "lang": None, "clock": None,
                     "hidden": [], "extra": [], "compact": False,
                     "top_cpu": 5, "top_memory": 5,
-                    "details": [], "unit": None}
+                    "details": [], "unit": None, "sections": False}
         try:
             # настройкам, в которых языка ещё нет: тогда виджет был только русским
             self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
@@ -944,6 +947,11 @@ class Widget(QWidget):
     def set_top(self, block, count):
         self.cfg["top_" + block] = count
         self.reshape()
+
+    def set_sections(self, on):
+        self.cfg["sections"] = on
+        self.save()
+        self.update()
 
     def set_compact(self, on):
         self.cfg["compact"] = on
@@ -1189,7 +1197,31 @@ class Widget(QWidget):
         p.setBrush(color)
         p.drawRoundedRect(rect, radius, radius)
 
-    def head(self, p, y, title, value, pct=None, lvl=0, alert=0, rows=0, value_color=None):
+    def bar_line(self, p, x, y, w, pct, color, limits, dim=False):
+        """Полоска вокруг линии y: сплошная цвета color или секции, где жёлтые и красные -
+        только те, что лежат за границами limits."""
+        if not self.cfg["sections"]:
+            self.box(p, QRectF(x, y - 2, w, 4), LINE, 2)
+            if pct > 0:
+                self.box(p, QRectF(x, y - 2, w * min(pct, 100) / 100, 4), color, 2)
+            return
+        count = round((w + SECTION_GAP) / (SECTION + SECTION_GAP))
+        step = (w + SECTION_GAP) / count
+        groups = {}
+        for i in range(count):
+            at = 100 * (i + .5) / count
+            groups.setdefault((level(at, limits), at <= pct), []).append(
+                QRectF(left := round(x + i * step), y - 3,
+                       round(x + (i + 1) * step) - SECTION_GAP - left, 7))
+        p.setPen(Qt.NoPen)
+        for (lvl, lit), rects in groups.items():
+            shade = QColor(DIM if dim else LEVELS[lvl])
+            shade.setAlpha(255 if lit else 45)
+            p.setBrush(shade)
+            p.drawRects(rects)
+
+    def head(self, p, y, title, value, pct=None, lvl=0, alert=0, rows=0, value_color=None,
+             limits=CPU_LOAD):
         """Заголовок блока. alert подсвечивает весь блок вместе с rows строками под ним."""
         p.setPen(QPen(LINE, 1))
         p.drawLine(PAD, y, WIDTH - PAD, y)
@@ -1199,10 +1231,9 @@ class Widget(QWidget):
         self.put(p, y + 10, 18, title, TEXT, self.f_head)
         self.put(p, y + 10, 18, value, value_color or TEXT, self.f_head, RIGHT)
         if pct is not None:
-            self.box(p, QRectF(PAD, y + 31, INNER, 4), LINE, 2)
-            if pct >= 1:
-                self.box(p, QRectF(PAD, y + 31, max(4, INNER * min(pct, 100) / 100), 4),
-                         LEVELS[lvl], 2)
+            # от 1% виден хотя бы кружок или одна секция
+            self.bar_line(p, PAD, y + 33, INNER, max(pct, 2) if pct >= 1 else 0,
+                          LEVELS[lvl], limits)
         return y + h
 
     def rows(self, p, y, items):
@@ -1310,7 +1341,7 @@ class Widget(QWidget):
         pct = 100 * used / size
         y = self.head(p, y, tr("Память"),
                       f"{num(used / 2**30)} / {size / 2**30:.0f} {tr('ГБ')}", pct,
-                      level(pct, MEM_LOAD))
+                      level(pct, MEM_LOAD), limits=MEM_LOAD)
         if self.has("memory_line"):
             y = self.draw_line(p, y, "memory")
         self.rows(p, y, d["mem_top"][:self.mem_n])
@@ -1426,9 +1457,7 @@ class Widget(QWidget):
         self.hits.append((QRectF(PAD - 4, y, 28, 26), "mute",
                           tr("Включить звук" if muted else "Выключить звук")))
         x, w = self.slider()
-        self.box(p, QRectF(x, y + 11, w, 4), LINE, 2)
-        if value > 0:
-            self.box(p, QRectF(x, y + 11, w * value, 4), DIM if muted else LEVELS[0], 2)
+        self.bar_line(p, x, y + 13, w, 100 * value, DIM if muted else LEVELS[0], CPU_LOAD, muted)
         r = 7 if "volume" in (self.hover, self.pressed) else 6
         self.box(p, QRectF(x + w * value - r, y + 13 - r, 2 * r, 2 * r), TEXT, r)
         self.put(p, y, 26, f"{value * 100:.0f}%", DIM if muted else TEXT, self.f_text, RIGHT)
@@ -1831,6 +1860,9 @@ class Widget(QWidget):
             a.setChecked(name == self.cfg["theme"])
             a.triggered.connect(lambda _=False, name=name: self.set_theme(name))
             colors.addAction(a)
+
+        check(tr("Полоски секциями, как на магнитофоне"), self.cfg["sections"],
+              self.set_sections)
 
         speed = menu.addMenu(tr("Обновлять каждые"))
         group = QActionGroup(speed)
