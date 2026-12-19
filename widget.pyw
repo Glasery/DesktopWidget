@@ -360,24 +360,58 @@ class Background(threading.Thread):
         self.ready, self.disks = False, winstat.disks()
         self.hidden, self.wake = (), threading.Event()  # скрытое не опрашиваем
 
+        self.lock = threading.Lock()
+        self.generation = 0
+        self.next_disk = self.next_net = 0
+
+    def show_blocks(self, hidden):
+        with self.lock:
+            old, self.hidden = self.hidden, tuple(hidden)
+            if ("net" in old) != ("net" in hidden):
+                self.generation += 1
+                self.ready, self.ping, self.ip = False, None, None
+                self.next_net = 0
+                self.wake.set()
+            if ("disks" in old) != ("disks" in hidden):
+                self.next_disk = 0
+                self.wake.set()
+
+    def network(self):
+        with self.lock:
+            return self.ready, self.ping, self.ip
+
     def run(self):
         while True:
-            self.step()
-            self.wake.wait(10)
             self.wake.clear()
+            self.step()
+            with self.lock:
+                due = [t for name, t in (("disks", self.next_disk), ("net", self.next_net))
+                       if name not in self.hidden]
+            self.wake.wait(max(0, min(due) - time.monotonic()) if due else None)
 
     def step(self):
-        if "disks" not in self.hidden:
+        with self.lock:
+            scan = "disks" not in self.hidden and time.monotonic() >= self.next_disk
+            if scan:
+                self.next_disk = time.monotonic() + 10
+        if scan:
             self.poll_disks()
-        if "net" not in self.hidden:
-            self.poll_net()
+        self.poll_net()
 
     def poll_disks(self):
         self.disks = winstat.disks()
 
     def poll_net(self):
-        self.ip, self.ping = winstat.local_ip(), winstat.ping()
-        self.ready = True
+        with self.lock:
+            if "net" in self.hidden or time.monotonic() < self.next_net:
+                return
+            generation = self.generation
+            self.next_net = time.monotonic() + 10
+        ip, ping = winstat.local_ip(), winstat.ping()
+        with self.lock:
+            # Пока ждали ответ, блок могли скрыть и открыть заново.
+            if generation == self.generation:
+                self.ip, self.ping, self.ready = ip, ping, True
 
 
 # --- шторка -------------------------------------------------------------------
@@ -943,7 +977,7 @@ class Widget(QWidget):
         b = self.back
         return {"gpu": self.gpu.read() if self.shows("gpu") else None,
                 "volume": self.audio.read() if self.shows("volume") else None,
-                "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else []}
+                "net": b.network(), "disks": b.disks if self.shows("disks") else []}
 
     def set_block(self, block, on):
         """Показать или скрыть блок либо кнопку. False, если для кнопки нет места."""
@@ -956,8 +990,8 @@ class Widget(QWidget):
         extra = [k for k in ICONS if k not in USUAL]
         hidden = [k for k in seen if not seen[k] and k not in extra]
         self.cfg["extra"] = [k for k in extra if seen[k]]
-        self.cfg["hidden"], self.back.hidden = hidden, tuple(hidden)
-        self.back.wake.set()
+        self.cfg["hidden"] = hidden
+        self.back.show_blocks(hidden)
         self.data.update(self.devices())
         self.reshape()
         return True
