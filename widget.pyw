@@ -354,7 +354,7 @@ class Sampler:
 class Background(threading.Thread):
     """Пинг и диски могут ждать ответа, поэтому они в стороне от окна."""
 
-    def __init__(self, disks_changed):
+    def __init__(self, disks_changed=None):
         super().__init__(daemon=True)
         self.ping = self.ip = None
         self.ready, self.disks = False, []
@@ -376,7 +376,7 @@ class Background(threading.Thread):
     def poll_disks(self):
         count = len(self.disks)
         self.disks = winstat.disks()
-        if len(self.disks) != count:
+        if self.disks_changed and len(self.disks) != count:
             self.disks_changed()
 
     def poll_net(self):
