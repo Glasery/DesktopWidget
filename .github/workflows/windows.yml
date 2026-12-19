@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONIOENCODING: utf-8  # setup.py пишет по-русски, а Windows на серверах английская
+
 jobs:
   test:
     runs-on: windows-latest
