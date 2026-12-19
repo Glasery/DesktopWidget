@@ -17,6 +17,8 @@ from update_install import launch
 
 DAY = 86400
 PREFIX = ".dw-update-"
+CURRENT = ".".join(map(str, VERSION))
+reserved = os.path.isreserved if hasattr(os.path, "isreserved") else lambda p: Path(p).is_reserved()
 
 
 def unpack(archive, dest, cancel):
@@ -29,7 +31,7 @@ def unpack(archive, dest, cancel):
                 raise InterruptedError
             parts = item.filename.rstrip("/").split("/")
             if (parts[0] != "DesktopWidget" or any(
-                    not p or p.endswith((" ", ".")) or "\\" in p or ":" in p or Path(p).is_reserved()
+                    not p or p.endswith((" ", ".")) or "\\" in p or ":" in p or reserved(p)
                     for p in parts)):
                 raise ValueError("archive path")
             if item.is_dir():
@@ -54,7 +56,13 @@ def signal_ready(exe):
     if name:
         stage = Path(name)
         if stage.parent == exe.parent and stage.name.startswith(PREFIX) and (stage / "proceed").is_file():
-            (stage / "ready").touch(exist_ok=False)
+            try:
+                if (stage / "tag").read_text("ascii") == "v" + CURRENT:
+                    (stage / "ready").touch(exist_ok=False)
+                    return
+            except OSError:
+                pass
+            QApplication.quit()  # помощник вернёт старую версию
 
 
 class Updates:
@@ -78,7 +86,7 @@ class Updates:
         return self.widget.cfg.get("auto_update", True) is True
 
     def menu(self, parent):
-        menu = parent.addMenu(tr("Обновления") + " · " + ".".join(map(str, VERSION)))
+        menu = parent.addMenu(tr("Обновления") + " · " + CURRENT)
         toggle = menu.addAction(tr("Автообновление с GitHub"))
         toggle.setCheckable(True)
         toggle.setChecked(self.enabled)
@@ -129,7 +137,7 @@ class Updates:
             if release is None:
                 self.result = "Установлена последняя версия"
                 return
-            _, file = release
+            tag, file = release
             dest = self.stage / "new"
             dest.mkdir()
             if self.single:
@@ -139,6 +147,7 @@ class Updates:
                 file.unlink()
             if not self.cancel.is_set():
                 launch(self.exe, self.stage, self.single)
+                (self.stage / "tag").write_text(tag, "ascii")
                 self.deadline = time.monotonic() + 24
                 self.result = None
         except Exception:
