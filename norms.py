@@ -7,6 +7,7 @@ import math
 import time
 
 import winstat
+from lang import num, tr
 
 FAST = 20             # с: короткие всплески не считаем
 CPU_NORM = 3600       # с: за сколько привыкает к новой нагрузке на процессор
@@ -19,11 +20,11 @@ FORGET = 30 * 86400
 
 
 def _pct(x):
-    return f"{x:.1f}%".replace(".", ",")
+    return num(x) + "%"
 
 
 def _gb(x):
-    return f"{x / 2**30:.1f} ГБ".replace(".", ",")
+    return f"{num(x / 2**30)} {tr('ГБ')}"
 
 
 class Norms:
@@ -49,14 +50,16 @@ class Norms:
 
             if f >= CPU_HEAVY:
                 cpu_flags[name] = (2 if f >= CPU_EXTREME else 1,
-                                   f"Сильно грузит процессор: {_pct(f)}")
+                                   tr("Сильно грузит процессор: {}").format(_pct(f)))
             elif learned and f >= ONE_CORE and f >= 4 * r[0]:
-                cpu_flags[name] = (1, f"Нетипично: сейчас {_pct(f)}, обычно {_pct(r[0])}")
+                cpu_flags[name] = (1, tr("Нетипично: сейчас {}, обычно {}")
+                                   .format(_pct(f), _pct(r[0])))
             if m >= MEM_HEAVY * ram:
                 mem_flags[name] = (2 if m >= MEM_EXTREME * ram else 1,
-                                   f"Занимает {100 * m / ram:.0f}% всей памяти")
+                                   tr("Занимает {}% всей памяти").format(round(100 * m / ram)))
             elif learned and m >= 2**30 and m >= 2 * r[1]:
-                mem_flags[name] = (1, f"Нетипично: сейчас {_gb(m)}, обычно {_gb(r[1])}")
+                mem_flags[name] = (1, tr("Нетипично: сейчас {}, обычно {}")
+                                   .format(_gb(m), _gb(r[1])))
 
             r[2] += dt
             r[0] += max(1 - math.exp(-dt / CPU_NORM), dt / r[2]) * (c - r[0])
