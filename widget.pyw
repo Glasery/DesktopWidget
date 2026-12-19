@@ -27,7 +27,6 @@ try:
                                QPainterPath, QPen, QPixmap, QPolygonF, QRegion)
     from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox, QToolTip,
                                    QWidget)
-    from PySide6.QtGui import QKeySequence, QShortcut
 
     import clocks
     import graphs
@@ -47,7 +46,8 @@ try:
 except ImportError:
     pynvml = None
 
-HERE = Path(__file__).resolve().parent
+FROZEN = getattr(sys, "frozen", False)  # собран в exe: настройки лежат рядом с ним
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG = HERE / "config.json"
 NORMS = HERE / "norms.json"
 PID_FILE = HERE / "widget.pid"
@@ -100,8 +100,7 @@ MONTHS_GEN = ("января февраля марта апреля мая июн
 DAYS = "понедельник вторник среда четверг пятница суббота воскресенье"
 BLOCKS = (("clock", "Часы"), ("calendar", "Календарь"), ("cpu", "Процессор"),
           ("memory", "Память"), ("page", "Подкачка"), ("disks", "Диски"), ("gpu", "Видеокарта"),
-          ("net", "Интернет"), ("volume", "Громкость"), ("mic", "Микрофон"),
-          ("buttons", "Кнопки внизу"))
+          ("net", "Интернет"), ("volume", "Громкость"), ("buttons", "Кнопки внизу"))
 COMPRESSED = "MemCompression", "Memory Compression"
 
 BUTTONS = (("curtain", "\ue746", "Шторка: скрыть рабочий стол на время звонка"),
@@ -136,6 +135,9 @@ UNITS = (("bits", "Автоматически, в битах"), ("bytes", "Ав�
 RATES = {"kbit": 125, "mbit": 125e3, "gbit": 125e6, "kb": 2**10, "mb": 2**20}  # байт в секунду
 QUIET = 125e3  # пик меньше этого не растягиваем на весь график: в покое он был бы забором
 DOWN, UP = QColor(120, 200, 120), QColor(120, 170, 225)  # приём и отдача
+# Движки громкости: (значок, выключен, подсказка включить, подсказка выключить)
+SLIDERS = {"volume": ("\ue767", "\ue74f", "Включить звук", "Выключить звук"),
+           "mic": ("\ue720", "\uec54", "Включить микрофон", "Выключить микрофон")}
 CONFIRM = {"shutdown": "Выключить?", "restart": "Перезагрузить?"}  # сначала переспросить
 IN_ROW, BUTTON_ROWS = 6, 2
 ICONS = {key: icon for key, icon, _ in BUTTONS}
@@ -814,7 +816,7 @@ class Widget(QWidget):
                     "hidden": [], "extra": [], "compact": False,
                     "top_cpu": 5, "top_memory": 5,
                     "details": [], "unit": None, "graph": "line",
-                    "meter": "solid", "thickness": 4, "rest": False, "ip": True}
+                    "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False}
         try:
             # настройкам, в которых языка ещё нет: тогда виджет был только русским
             self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
@@ -841,7 +843,8 @@ class Widget(QWidget):
         self.f_text = self._font(12)
         self.f_icon = self._font(17, family="Segoe MDL2 Assets")
         self.f_small = self._font(11)
-        self.gpu, self.sampler, self.audio = Gpu(), Sampler(), Volume()
+        self.gpu, self.sampler = Gpu(), Sampler()
+        self.audio, self.mic = Volume(), Volume(True)
         self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
         self.past = {"cpu": graphs.History(), "memory": graphs.History(),
                      "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
@@ -853,21 +856,15 @@ class Widget(QWidget):
         self.base = BG  # фон под показателями
         self.hits, self.hover, self.armed, self.armed_at = [], None, None, 0
         self.pressed = self.grip = self.press_at = None
+        self.mic_target = self.mic_gesture = None
         self.moved = False
         self.layout_key = None
         self.k = 1.0  # во сколько раз виджет уменьшен, чтобы влезть в экран
         self.full = self.cpu_n = self.mem_n = self.disk_n = 0  # высота до уменьшения и строки
         self.split = 0  # где кончается календарь и начинается полупрозрачная часть
         self.month = None  # (год, месяц), если в календаре открыт не текущий
-        self.mic_target = self.mic_gesture = None
-        shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
-        shortcut.setAutoRepeat(False)
-        shortcut.activated.connect(self.mic_menu)
         self.arm_timer = QTimer(self, singleShot=True, interval=6000)
         self.arm_timer.timeout.connect(self.disarm)
-        self.mic, self.peak = None, None
-        self.mic_timer = QTimer(self, interval=125)
-        self.mic_timer.timeout.connect(self.update_peak)
         self.data = self.collect()
         self.fit()
         self.back.start()
@@ -932,7 +929,7 @@ class Widget(QWidget):
         self.reshape()
 
     def shows(self, block):
-        if block == "mic" or block in ICONS and block not in USUAL:
+        if block in ICONS and block not in USUAL:
             return block in self.cfg["extra"]
         return block not in self.cfg["hidden"]
 
@@ -941,71 +938,12 @@ class Widget(QWidget):
         shown = [b for b in BUTTONS if self.shows(b[0])] if self.shows("buttons") else []
         return shown[:IN_ROW * BUTTON_ROWS]
 
-    def read_mic(self):
-        if not self.shows("mic"):
-            if self.mic:
-                self.mic_timer.stop()
-                self.mic.close()
-                self.mic = self.peak = None
-            return None
-        if not self.mic:
-            self.mic = Volume(capture=True)
-        state = self.mic.read()
-        if state and not state[1]:
-            if not self.mic_timer.isActive():
-                self.mic_timer.start()
-        else:
-            self.mic_timer.stop()
-            self.peak = None
-        return state
-
-    def update_peak(self):
-        if self.mic:
-            value = self.mic.peak()
-            peak = round(value * 100) if value is not None else None
-            if peak != self.peak:
-                self.peak = peak
-                self.update()
-
-    def mic_menu(self):
-        """Меню ввода с клавиатуры. Состояние может измениться, пока меню открыто."""
-        if not self.shows("mic") or self.curtain.held():
-            return
-        self.data["mic"] = state = self.read_mic()
-        self.update()
-        menu = QMenu(self)
-        title = tr("Микрофон") + (" — " + self.mic.name if state and self.mic.name else "")
-        menu.setAccessibleName(title)
-        menu.addAction(title.replace("&", "&&")).setEnabled(False)
-        if state:
-            value, muted = state
-            endpoint = self.mic.endpoint
-            toggle = menu.addAction(tr("Включить микрофон" if muted else "Выключить микрофон"))
-            up = menu.addAction(tr("Громкость") + " +5%")
-            down = menu.addAction(tr("Громкость") + " −5%")
-            menu.setActiveAction(toggle)
-        else:
-            menu.addAction(tr("нет данных")).setEnabled(False)
-        chosen = menu.exec(self.mapToGlobal(self.rect().center()))
-        menu.deleteLater()
-        if state and chosen == toggle:
-            self.mute_mic((endpoint, not muted))
-        elif state and chosen in (up, down):
-            self.set_volume(value + (.05 if chosen == up else -.05), "mic", endpoint)
-
-    def mute_mic(self, target):
-        if self.mic and target:
-            endpoint, mute = target
-            self.mic.mute(mute, endpoint)
-            self.data["mic"] = self.read_mic()
-            self.update()
-
     def devices(self):
         """Всё, кроме программ. Скрытое не опрашиваем."""
         b = self.back
-        return {"mic": self.read_mic(),
-                "gpu": self.gpu.read() if self.shows("gpu") else None,
+        return {"gpu": self.gpu.read() if self.shows("gpu") else None,
                 "volume": self.audio.read() if self.shows("volume") else None,
+                "mic": self.mic.read() if self.cfg["mic"] else None,
                 "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else []}
 
     def set_block(self, block, on):
@@ -1016,7 +954,7 @@ class Widget(QWidget):
         if not on and block in ("buttons", self.armed):
             self.disarm()  # вопрос о перезагрузке исчезает вместе с кнопкой
         seen = {k: on if k == block else self.shows(k) for k, *_ in BLOCKS + BUTTONS}
-        extra = ["mic"] + [k for k in ICONS if k not in USUAL]
+        extra = [k for k in ICONS if k not in USUAL]
         hidden = [k for k in seen if not seen[k] and k not in extra]
         self.cfg["extra"] = [k for k in extra if seen[k]]
         self.cfg["hidden"], self.back.hidden = hidden, tuple(hidden)
@@ -1039,8 +977,10 @@ class Widget(QWidget):
         self.reshape()
 
     def set_row(self, name, on):
-        """Необязательные строки: rest - «Остальное», ip - «Локальный IP»."""
+        """Необязательные строки: rest - «Остальное», ip - «Локальный IP», mic - микрофон."""
         self.cfg[name] = on
+        if name == "mic":
+            self.data["mic"] = self.mic.read() if on else None
         self.reshape()
 
     def set_meter(self, name, value):
@@ -1092,7 +1032,8 @@ class Widget(QWidget):
         room = self.curtain.room().height() - 2 * EDGE
         key = (room, tuple(self.cfg["hidden"]), tuple(self.cfg["extra"]), self.cfg["clock"],
                tuple(self.cfg["details"]), self.cfg["thickness"], self.cfg["rest"],
-               self.cfg["ip"], self.cfg["compact"], self.cfg["top_cpu"], self.cfg["top_memory"],
+               self.cfg["ip"], self.cfg["mic"], self.cfg["compact"],
+               self.cfg["top_cpu"], self.cfg["top_memory"],
                bool(self.data["gpu"]), bool(self.gpu.other),
                self.data["volume"] is None, len(self.data["disks"]))
         if key == self.layout_key:
@@ -1274,8 +1215,6 @@ class Widget(QWidget):
         else:
             y = self.draw_data(p, y)
         y = self.draw_volume(p, y)
-        if self.shows("mic"):
-            y = self.draw_volume(p, y, "mic")
         return self.draw_buttons(p, y) + 10
 
     def draw_data(self, p, y):
@@ -1561,48 +1500,38 @@ class Widget(QWidget):
             items.append((tr("Локальный IP"), ip or (tr("нет сети") if ready else "…")))
         return self.rows(p, y, items) + GAP
 
-    def draw_volume(self, p, y, key="volume"):
-        mic = key == "mic"
-        vol = self.data[key]
-        if mic:
-            self.mic_target = (self.mic.endpoint, not vol[1]) if vol else None
-        if vol is None and not mic:
+    def draw_volume(self, p, y):
+        shown = [x for x in SLIDERS if (self.cfg["mic"] if x == "mic" else self.data[x])]
+        if not shown:
             return y
         p.setPen(QPen(LINE, 1))
         p.drawLine(PAD, y, WIDTH - PAD, y)
         y += 9
-        if vol is None:
-            self.put(p, y, 26, tr("Микрофон"), TEXT, self.f_text)
-            self.put(p, y, 26, tr("нет данных"), DIM, self.f_text, RIGHT)
-            return y + 47
-        value, muted = vol
-        if mic:
-            toggle, icon = "mic_mute", "\ue720"
-            tip = tr("Включить микрофон" if muted else "Выключить микрофон")
-        else:
-            toggle, icon = "mute", "\ue74f" if muted else "\ue767"
-            tip = tr("Включить звук" if muted else "Выключить звук")
-        self.put(p, y, 26, icon, LEVELS[2] if muted else ACCENT if self.hover == toggle else TEXT,
-                 self.f_icon, x=PAD, w=24)
-        if mic and muted:
-            p.setPen(QPen(LEVELS[2], 2))
-            p.drawLine(PAD, y + 22, PAD + 18, y + 4)
-        self.hits.append((QRectF(PAD - 4, y, 28, 26), toggle, tip))
+        for name in shown:
+            self.draw_slider(p, y, name)
+            y += 26
+        return y + 9
+
+    def draw_slider(self, p, y, name):
+        icon, off, turn_on, turn_off = SLIDERS[name]
         x, w = self.slider()
+        if not self.data[name]:  # строку микрофона просили показать, а его нет
+            self.put(p, y, 26, off, DIM, self.f_icon, x=PAD, w=24)
+            self.put(p, y, 26, tr("микрофон не найден"), DIM, self.f_text, x=x, w=INNER + PAD - x)
+            return
+        value, muted = self.data[name]
+        if name == "mic":
+            self.mic_target = self.mic.endpoint, not muted
+        self.put(p, y, 26, off if muted else icon,
+                 LEVELS[2] if muted else ACCENT if self.hover == "mute " + name else TEXT,
+                 self.f_icon, x=PAD, w=24)
+        self.hits.append((QRectF(PAD - 4, y, 28, 26), "mute " + name,
+                          tr(turn_on if muted else turn_off)))
         self.bar_line(p, x, y + 13, w, 100 * value, DIM if muted else LEVELS[0], CPU_LOAD, muted)
-        r = 7 if key in (self.hover, self.pressed) else 6
+        r = 7 if name in (self.hover, self.pressed) else 6
         self.box(p, QRectF(x + w * value - r, y + 13 - r, 2 * r, 2 * r), TEXT, r)
         self.put(p, y, 26, f"{value * 100:.0f}%", DIM if muted else TEXT, self.f_text, RIGHT)
-        self.hits.append((QRectF(x - 8, y, w + 16, 26), key, tr("Микрофон") if mic else ""))
-        if mic:
-            if self.peak is None:
-                self.put(p, y + 25, 13, "—", DIM, self.f_text, CENTER, x, w)
-            else:
-                self.bar_line(p, x, y + 31, w, self.peak, ACCENT, CPU_LOAD)
-            self.hits.append((QRectF(x, y + 26, w, 11), None, tr("Уровень сигнала")
-                              if self.peak is not None else tr("нет данных")))
-            y += 12
-        return y + 35
+        self.hits.append((QRectF(x - 8, y, w + 16, 26), name, ""))
 
     @staticmethod
     def slider():
@@ -1679,18 +1608,19 @@ class Widget(QWidget):
         if e.button() != Qt.LeftButton:
             return
         self.pressed = self.hit(e.position())[0]
-        if self.pressed in ("mic", "mic_mute"):
+        if self.pressed in ("mic", "mute mic"):
+            # Между нажатием и отпусканием могут смениться и микрофон, и его состояние.
             self.mic_gesture = self.mic_target
-        if self.pressed in ("volume", "mic"):
-            self.drag_volume(e.position().x())
+        if self.pressed in SLIDERS:
+            self.drag_volume(e.position().x(), self.pressed)
             return
         self.press_at, self.moved = e.globalPosition().toPoint(), False
         if not self.curtain.held():  # под замком виджет не сдвинуть
             self.grip = self.press_at - self.pos()
 
     def mouseMoveEvent(self, e):
-        if self.pressed in ("volume", "mic"):
-            self.drag_volume(e.position().x())
+        if self.pressed in SLIDERS:
+            self.drag_volume(e.position().x(), self.pressed)
         elif self.grip is None:
             self.set_hover(self.hit(e.position())[0])
         else:
@@ -1705,7 +1635,7 @@ class Widget(QWidget):
         if e.button() != Qt.LeftButton:
             return
         key, self.pressed, self.grip = self.pressed, None, None
-        if key in ("volume", "mic"):
+        if key in SLIDERS:
             self.update()
         elif self.moved:
             self.moved = False
@@ -1723,35 +1653,32 @@ class Widget(QWidget):
             self.curtain.toggle_lock()
 
     def wheelEvent(self, e):
-        key = self.hit(e.position())[0]
-        if key in ("volume", "mute", "mic", "mic_mute"):
-            source = "mic" if key in ("mic", "mic_mute") else "volume"
-            if self.data[source]:
-                self.set_volume(self.data[source][0] + e.angleDelta().y() / 120 * .02, source)
+        key = self.hit(e.position())[0] or ""
+        name = key.replace("mute ", "")
+        if name in SLIDERS and self.data[name]:
+            self.set_volume(self.data[name][0] + e.angleDelta().y() / 120 * .02, name)
         elif key == "theme" and e.angleDelta().y():
             self.next_theme(-1 if e.angleDelta().y() > 0 else 1)
 
-    def drag_volume(self, mouse_x):
+    def drag_volume(self, mouse_x, name="volume"):
         x, w = self.slider()
-        endpoint = self.mic_gesture[0] if self.pressed == "mic" and self.mic_gesture else None
-        self.set_volume((mouse_x / self.k - x) / w, self.pressed, endpoint)
+        self.set_volume((mouse_x / self.k - x) / w, name)
 
-    def set_volume(self, value, key="volume", endpoint=None):
-        if self.data[key] is None:  # устройство отключили прямо во время движения
+    def set_volume(self, value, name="volume"):
+        if self.data[name] is None:  # устройство отключили прямо во время движения
             return
-        value = min(1.0, max(0.0, value))
-        if key == "mic":
-            if endpoint is None and self.mic_target:
-                endpoint = self.mic_target[0]
-            self.mic.set(value, endpoint)  # ползунок не снимает запрет на передачу звука
-            self.data[key] = self.read_mic()
+        value, muted = min(1.0, max(0.0, value)), self.data[name][1]
+        if name == "mic":
+            target = self.mic_gesture or self.mic_target
+            if target:
+                self.mic.set(value, target[0])
+            self.data[name] = self.mic.read()
         else:
-            muted = self.data[key][1]
             if muted and value > 0:
                 self.audio.mute(False)
                 muted = False
             self.audio.set(value)
-            self.data[key] = value, muted
+            self.data[name] = value, muted
         self.update()
 
     def click(self, key):
@@ -1761,11 +1688,15 @@ class Widget(QWidget):
             self.flip_month(1 if key == "next" else -1)
         elif key == "today":
             self.month = None
-        elif key == "mic_mute":
-            self.mute_mic(self.mic_gesture or self.mic_target)
-        elif key == "mute":
-            self.audio.mute(not self.data["volume"][1])
-            self.data["volume"] = self.audio.read()
+        elif key.startswith("mute "):
+            name = key[5:]
+            source = self.mic if name == "mic" else self.audio
+            if name == "mic" and self.mic_gesture:
+                endpoint, mute = self.mic_gesture
+                source.mute(mute, endpoint)
+            elif name == "volume" and self.data[name]:
+                source.mute(not self.data[name][1])
+            self.data[name] = source.read()
             self.fit()
         elif key == "curtain":
             self.toggle_curtain()
@@ -1991,12 +1922,14 @@ class Widget(QWidget):
             group.addAction(a)
 
         for name, block, title in (("rest", "cpu", "Строка «Остальное» у процессора"),
-                                   ("ip", "net", "Строка «Локальный IP»")):
+                                   ("ip", "net", "Строка «Локальный IP»"),
+                                   ("mic", None, "Громкость микрофона")):
             a = blocks.addAction(tr(title))
             a.setCheckable(True)
             a.setChecked(self.cfg[name])
-            a.setEnabled(self.shows(block))
-            toggles[block].toggled.connect(a.setEnabled)
+            if block:
+                a.setEnabled(self.shows(block))
+                toggles[block].toggled.connect(a.setEnabled)
             a.toggled.connect(lambda on, name=name: self.set_row(name, on))
 
         buttons = StayMenu(tr("Кнопки внизу"), menu)
@@ -2089,8 +2022,8 @@ def set_autostart(on):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             exe = Path(sys.executable).with_name("pythonw.exe")
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ,
-                              f'"{exe}" "{Path(__file__).resolve()}"')
+            command = f'"{sys.executable}"' if FROZEN else f'"{exe}" "{Path(__file__).resolve()}"'
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, command)
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)
