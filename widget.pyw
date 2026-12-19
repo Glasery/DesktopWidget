@@ -24,7 +24,7 @@ from lang import num, tr
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
     from PySide6.QtGui import (QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter,
-                               QPainterPath, QPen, QPixmap, QPolygonF, QRegion)
+                               QPainterPath, QPen, QPixmap, QPolygonF, QRegion, QContextMenuEvent)
     from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox, QToolTip,
                                    QWidget)
 
@@ -800,6 +800,7 @@ class StayMenu(QMenu):
 class Widget(QWidget):
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_AlwaysShowToolTips)
@@ -1674,8 +1675,7 @@ class Widget(QWidget):
             what = self.armed
             self.disarm()
             if key == "yes" and what:
-                self.sampler.norms.save()
-                self.run(what)
+                self.run_confirmed(what)
         elif key == "steam":
             self.open_steam()
         else:
@@ -1719,6 +1719,10 @@ class Widget(QWidget):
         box.setTextFormat(Qt.PlainText)
         box.setWindowFlag(Qt.WindowStaysOnTopHint)
         return box
+
+    def run_confirmed(self, what):
+        self.sampler.norms.save()
+        self.run(what)
 
     def run(self, what):
         try:
@@ -1802,10 +1806,26 @@ class Widget(QWidget):
             tr("В панели помещается не больше {} кнопок: два ряда по {}.\n\n"
                "Сначала отключите одну из лишних.").format(IN_ROW * BUTTON_ROWS, IN_ROW)).exec())
 
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_F10 and not e.modifiers():
+            if not e.isAutoRepeat():
+                self.open_menu()
+        else:
+            super().keyPressEvent(e)
+
     def contextMenuEvent(self, e):
+        self.open_menu(None if e.reason() == QContextMenuEvent.Keyboard else e.globalPos())
+
+    def open_menu(self, pos=None):
         if self.curtain.held():
             return  # отсюда можно закрыть виджет вместе со шторкой
         menu = QMenu(self)
+        buttons = self.bar()
+        if buttons:
+            actions = menu.addMenu(tr("Действия"))
+            for key, _, tip in buttons:
+                actions.addAction(tr(tip)).setData(key)
+            menu.addSeparator()
         menu.addAction(tr("Закрепить на месте"), self.pin)
         menu.addAction(tr("Сделать это место постоянным"),
                        self.make_home).setEnabled(bool(self.away))
@@ -1964,8 +1984,26 @@ class Widget(QWidget):
         check(tr("Запускать вместе с Windows"), autostart_on(), set_autostart)
         menu.addSeparator()
         menu.addAction(tr("Закрыть виджет"), self.leave)
-        menu.exec(e.globalPos())
+        if pos is None:
+            pos = self.mapToGlobal(self.rect().center())
+        selected = menu.exec(pos)
+        key = selected.data() if selected else None
         menu.deleteLater()
+        if key not in ICONS or self.curtain.held():
+            return
+        self.disarm()
+        if key not in CONFIRM:
+            self.click(key)
+            return
+        # Удержание Enter не должно подтверждать перезагрузку или выключение.
+        box = self.ask(self.windowTitle(), tr(CONFIRM[key]))
+        yes = box.addButton(tr("Да"), QMessageBox.YesRole)
+        no = box.addButton(tr("Нет"), QMessageBox.NoRole)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        box.exec()
+        if box.clickedButton() == yes:
+            self.run_confirmed(key)
 
 
 # --- запуск -------------------------------------------------------------------
