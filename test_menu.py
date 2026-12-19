@@ -1,30 +1,14 @@
 """Проверки меню без запуска мониторинга, чтения настроек и системных команд."""
-import runpy
-import unittest
-from pathlib import Path
 from unittest.mock import Mock
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
+from PySide6.QtWidgets import QMenu, QMessageBox
 
-Widget = runpy.run_path(str(Path(__file__).with_name("widget.pyw")))["Widget"]
+from qt_test_support import Widget, WidgetTestCase
 
 
-class MenuTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
-
-    def setUp(self):
-        w = self.w = Widget.__new__(Widget)
-        QWidget.__init__(w)
-        w.cfg = {"hidden": [], "extra": []}
-        w.curtain = Mock()
-        w.curtain.held.return_value = False
-        w.run, w.sampler = Mock(), Mock()
-        w.arm_timer = QTimer(w)
-
+class MenuTests(WidgetTestCase):
     def test_actions_follow_buttons(self):
         menu = QMenu()
         self.w.refresh_actions(menu)
