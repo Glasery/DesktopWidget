@@ -499,6 +499,11 @@ class Strip(QWidget):
         p.drawRoundedRect(area.adjusted(.5, .5, -.5, 0), 8, 8)
 
 
+def ending_session():
+    """Замок шторки не должен препятствовать завершению сеанса Windows."""
+    return QApplication.closingDown() or QApplication.instance().isSavingSession()
+
+
 class Curtain(QWidget):
     """Матовая панель поверх значков рабочего стола, но под всеми программами.
 
@@ -623,6 +628,14 @@ class Curtain(QWidget):
     def hideEvent(self, _):
         self.guard.stop()
         self.strip.hide()
+
+    def closeEvent(self, e):
+        if ending_session():
+            return
+        if self.held():
+            e.ignore()
+        elif self.isVisible():
+            self.widget.toggle_curtain()
 
     def outline(self):
         """Слева шторка упирается в край экрана, поэтому скруглены только правые углы."""
@@ -1777,6 +1790,15 @@ class Widget(QWidget):
 
     def leave(self):
         QApplication.quit()
+
+    def closeEvent(self, e):
+        if ending_session():
+            return
+        if self.curtain.held():
+            e.ignore()
+            return
+        self.curtain.hide()
+        self.leave()
 
     def disarm(self):
         self.arm_timer.stop()
