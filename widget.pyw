@@ -29,6 +29,7 @@ try:
                                    QWidget)
 
     import clocks
+    import graphs
 except ImportError as e:  # у pythonw нет консоли, и ошибка осталась бы невидимой
     lang.use(None)
     C.windll.user32.MessageBoxW(None, tr("Не хватает компонентов виджета. Запустите setup.bat "
@@ -116,6 +117,16 @@ BUTTONS = (("curtain", "\ue746", "Шторка: скрыть рабочий ст
            ("restart", "\ue72c", "Перезагрузить"))
 # Кнопки, которые видны сразу; остальные включаются в меню
 USUAL = "curtain", "tasks", "steam", "panel", "netcenter", "restart"
+# Графики и скорость: всё выключено, пока не включат в меню. Ключ, блок, в котором живёт, название
+DETAILS = (("cpu_line", "cpu", "График процессора"), ("cores", "cpu", "Графики по ядрам"),
+           ("memory_line", "memory", "График памяти"), ("net_line", "net", "График сети"),
+           ("speed", "net", "Скорость интернета"))
+UNITS = (("bits", "Автоматически, в битах"), ("bytes", "Автоматически, в байтах"),
+         ("kbit", "Кбит/с"), ("mbit", "Мбит/с"), ("gbit", "Гбит/с"),
+         ("kb", "КБ/с"), ("mb", "МБ/с"))
+RATES = {"kbit": 125, "mbit": 125e3, "gbit": 125e6, "kb": 2**10, "mb": 2**20}  # байт в секунду
+QUIET = 125e3  # пик меньше этого не растягиваем на весь график: в покое он был бы забором
+DOWN, UP = QColor(120, 200, 120), QColor(120, 170, 225)  # приём и отдача
 CONFIRM = {"shutdown": "Выключить?", "restart": "Перезагрузить?"}  # сначала переспросить
 IN_ROW, BUTTON_ROWS = 6, 2
 ICONS = {key: icon for key, icon, _ in BUTTONS}
@@ -178,6 +189,17 @@ def fmt_mb(n):
 def fmt_disk(n):
     gb = n / 2**30
     return f"{num(gb / 1024)} {tr('ТБ')}" if gb >= 1000 else f"{gb:.0f} {tr('ГБ')}"
+
+
+def fmt_speed(rate, unit):
+    """rate - байт в секунду."""
+    if unit in ("bits", "bytes"):
+        steps = ("gbit", "mbit", "kbit") if unit == "bits" else ("mb", "kb")
+        unit = next((u for u in steps if rate >= RATES[u]), steps[-1])
+    value = rate / RATES[unit]
+    small = {"kbit": 0, "kb": 1, "gbit": 3}.get(unit, 2)
+    digits = 0 if value >= 100 or not value else min(1, small) if value >= 10 else small
+    return f"{num(value, digits)} {tr(dict(UNITS)[unit])}"
 
 
 def level(value, limits):
@@ -778,7 +800,8 @@ class Widget(QWidget):
                     "theme": None, "steam": None, "pc": None,
                     "lang": None, "clock": None,
                     "hidden": [], "extra": [], "compact": False,
-                    "top_cpu": 5, "top_memory": 5}
+                    "top_cpu": 5, "top_memory": 5,
+                    "details": [], "unit": None}
         try:
             # настройкам, в которых языка ещё нет: тогда виджет был только русским
             self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
@@ -788,13 +811,19 @@ class Widget(QWidget):
             self.cfg.pop(old, None)
         self.cfg["lang"] = lang.use(self.cfg["lang"])
         self.cfg["clock"] = clocks.known(self.cfg["clock"])
+        if self.cfg["unit"] not in dict(UNITS):
+            self.cfg["unit"] = "bits"
         self.settle()
         self.away = None  # куда виджет временно отодвинули; после перезапуска он снова дома
         self.f_arrow = self._font(11, family="Segoe MDL2 Assets")
         self.f_head = self._font(13, QFont.DemiBold)
         self.f_text = self._font(12)
         self.f_icon = self._font(17, family="Segoe MDL2 Assets")
+        self.f_small = self._font(11)
         self.gpu, self.sampler, self.audio = Gpu(), Sampler(), Volume()
+        self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
+        self.past = {"cpu": graphs.History(), "memory": graphs.History(),
+                     "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
         self.back = Background()
         self.back.hidden = tuple(self.cfg["hidden"])
         self.cfg["curtain_solid"] = False  # первый раз шторка всегда открывается матовой
@@ -837,7 +866,37 @@ class Widget(QWidget):
     _font = staticmethod(clocks.font)
 
     def collect(self):
-        return {"now": datetime.now(), **self.devices(), **self.sampler.read()}
+        data = {"now": datetime.now(), **self.devices(), **self.sampler.read()}
+        at, (used, size) = time.monotonic(), data["mem"]
+        self.past["cpu"].add(at, (data["cpu"],))
+        self.past["memory"].add(at, (100 * used / size,))
+        # сеть и ядра опрашиваем, только пока их показывают
+        for name, source, on in (("net", self.traffic, self.has("speed") or self.has("net_line")),
+                                 ("cores", self.cores, self.has("cores"))):
+            data["now_" + name] = values = source.read() if on else source.forget()
+            if values:
+                self.past[name].add(at, values)
+            elif not on:
+                self.past[name].clear()
+        return data
+
+    def has(self, detail):
+        """Включён ли график или скорость: сам и блок, в котором он живёт."""
+        return detail in self.cfg["details"] and \
+            any(key == detail and self.shows(block) for key, block, _ in DETAILS)
+
+    def set_detail(self, detail, on):
+        self.cfg["details"] = [k for k, *_ in DETAILS
+                               if (on if k == detail else k in self.cfg["details"])]
+        if on and detail in ("speed", "net_line"):
+            self.traffic.read()  # точка отсчёта: скорость будет уже при следующем обновлении
+        if on and detail == "cores":
+            self.cores.read()
+        self.reshape()
+
+    def set_unit(self, unit):
+        self.cfg["unit"] = unit
+        self.reshape()
 
     def shows(self, block):
         if block in ICONS and block not in USUAL:
@@ -929,7 +988,7 @@ class Widget(QWidget):
         compact: не растягивать списки программ на всю высоту экрана."""
         room = self.curtain.room().height() - 2 * EDGE
         key = (room, tuple(self.cfg["hidden"]), tuple(self.cfg["extra"]), self.cfg["clock"],
-               self.cfg["compact"], self.cfg["top_cpu"],
+               tuple(self.cfg["details"]), self.cfg["compact"], self.cfg["top_cpu"],
                self.cfg["top_memory"], bool(self.data["gpu"]), bool(self.gpu.other),
                self.data["volume"] is None, len(self.data["disks"]))
         if key == self.layout_key:
@@ -1233,6 +1292,15 @@ class Widget(QWidget):
         freq = f"{num(d['freq'] / 1000)} {tr('ГГц')}  ·  " if d["freq"] else ""
         y = self.head(p, y, tr("Процессор"), f"{freq}{num(d['cpu'])}%", d["cpu"],
                       level(d["cpu"], CPU_LOAD))
+        if self.has("cpu_line"):
+            y = self.draw_line(p, y, "cpu")
+        if self.has("cores") and self.cores.count:
+            spots = graphs.cells(PAD, y + 2, INNER, self.cores.count)
+            graphs.cores(p, spots, self.past["cores"], ACCENT)
+            for i, spot in enumerate(spots):
+                now = num(d["now_cores"][i], 0) if d["now_cores"] else "—"
+                self.hits.append((spot, None, tr("Логическое ядро {}: {}%").format(i + 1, now)))
+            y = spots[-1].bottom() + 7
         self.rows(p, y, d["cpu_top"][:self.cpu_n])
         return y + ROW * self.cpu_n + GAP
 
@@ -1243,8 +1311,36 @@ class Widget(QWidget):
         y = self.head(p, y, tr("Память"),
                       f"{num(used / 2**30)} / {size / 2**30:.0f} {tr('ГБ')}", pct,
                       level(pct, MEM_LOAD))
+        if self.has("memory_line"):
+            y = self.draw_line(p, y, "memory")
         self.rows(p, y, d["mem_top"][:self.mem_n])
         return y + ROW * self.mem_n + GAP
+
+    def draw_line(self, p, y, name):
+        """График в процентах: процессор или память."""
+        rect, past = QRectF(PAD, y + 2, INNER, graphs.HEIGHT), self.past[name]
+        graphs.plot(p, rect, past, [(0, ACCENT)])
+        if seen := past.seen():
+            self.hits.append((rect, None, tr("За {} мин: в среднем {}%, пик {}%").format(
+                graphs.SPAN // 60, num(sum(seen) / len(seen), 0), num(max(seen), 0))))
+        return rect.bottom() + 7
+
+    def draw_traffic(self, p, y):
+        """Приём и отдача на одном графике; масштаб по самой большой скорости на нём."""
+        past, unit = self.past["net"], self.cfg["unit"]
+        peaks = [max(past.seen(i), default=0) for i in (0, 1)]
+        x = PAD
+        for text, color in (tr("↓ приём"), DOWN), (tr("↑ отдача"), UP):
+            self.put(p, y, graphs.CAPTION, text, color, self.f_small, x=x)
+            x += p.fontMetrics().horizontalAdvance(text) + 9
+        self.put(p, y, graphs.CAPTION, tr("пик {}").format(fmt_speed(max(peaks), unit)),
+                 DIM, self.f_small, RIGHT)
+        rect = QRectF(PAD, y + graphs.CAPTION + 2, INNER, graphs.HEIGHT)
+        # отдача под приёмом: он обычно важнее
+        graphs.plot(p, rect, past, [(1, UP), (0, DOWN)], max(QUIET, 1.05 * max(peaks)))
+        self.hits.append((rect, None, tr("За {} мин\nПриём: пик {}\nОтдача: пик {}").format(
+            graphs.SPAN // 60, *(fmt_speed(x, unit) for x in peaks))))
+        return rect.bottom() + 7
 
     def draw_storage(self, p, y):
         d = self.data
@@ -1301,9 +1397,19 @@ class Widget(QWidget):
         offline = ready and ping is None
         value = "…" if not ready else tr("нет") if offline else \
             tr("есть  ·  {} мс").format(ping or "<1")
-        y = self.head(p, y, tr("Интернет"), value, alert=2 if offline else 0, rows=1,
+        graph, speed = self.has("net_line"), self.has("speed")
+        tall = (graphs.CAPTION + graphs.HEIGHT + 9) / ROW if graph else 0
+        y = self.head(p, y, tr("Интернет"), value, alert=2 if offline else 0,
+                      rows=1 + 2 * speed + tall,
                       value_color=LEVELS[2] if offline else LEVELS[0] if ready else DIM)
-        return self.rows(p, y, [
+        if graph:
+            y = self.draw_traffic(p, y)
+        items = []
+        if speed:
+            now = self.data["now_net"]
+            items = [(tr(name), fmt_speed(now[i], self.cfg["unit"]) if now else "…")
+                     for i, name in enumerate(("Приём", "Отдача"))]
+        return self.rows(p, y, items + [
             (tr("Локальный IP"), ip or (tr("нет сети") if ready else "…"))]) + GAP
 
     def draw_volume(self, p, y):
@@ -1666,6 +1772,30 @@ class Widget(QWidget):
                 a.setChecked(n == self.cfg["top_" + block])
                 a.triggered.connect(lambda _=False, b=block, n=n: self.set_top(b, n))
                 group.addAction(a)
+
+        details = StayMenu(tr("Графики и скорость"), menu)
+        menu.addMenu(details)
+        for key, block, title in DETAILS:
+            if key == "speed":
+                details.addSeparator()
+            a = details.addAction(tr(title))
+            a.setCheckable(True)
+            a.setChecked(key in self.cfg["details"])
+            a.setEnabled(self.shows(block))  # живёт внутри блока, без него негде показать
+            toggles[block].toggled.connect(a.setEnabled)
+            a.toggled.connect(lambda on, key=key: self.set_detail(key, on))
+        units = StayMenu(tr("Единицы скорости"), details)
+        details.addMenu(units).setEnabled(self.shows("net"))
+        toggles["net"].toggled.connect(units.menuAction().setEnabled)
+        group = QActionGroup(units)
+        for unit, title in UNITS:
+            if unit == "kbit":
+                units.addSeparator()
+            a = units.addAction(tr(title))
+            a.setCheckable(True)
+            a.setChecked(unit == self.cfg["unit"])
+            a.triggered.connect(lambda _=False, unit=unit: self.set_unit(unit))
+            group.addAction(a)
 
         buttons = StayMenu(tr("Кнопки внизу"), menu)
         menu.addMenu(buttons).setEnabled(self.shows("buttons"))

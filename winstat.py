@@ -234,7 +234,99 @@ def disks():
     return out
 
 
+class _Core(C.Structure):
+    _fields_ = [(n, C.c_longlong) for n in ("idle", "kernel", "user", "dpc", "interrupt")] + [
+        ("count", W.ULONG)]
+
+
+class Cores:
+    """Загрузка каждого логического ядра в % между двумя опросами."""
+
+    def __init__(self):
+        self.buf, self.prev, self.at, self.last = (_Core * 64)(), None, 0, None
+        self.count = len(self._times())
+
+    def _times(self):
+        need = W.ULONG()
+        if _nt(8, self.buf, C.sizeof(self.buf), C.byref(need)):
+            return []
+        return [(c.idle, c.kernel + c.user) for c in self.buf[:need.value // C.sizeof(_Core)]]
+
+    def read(self):
+        """[%, ...] или None, если сравнивать ещё не с чем."""
+        now = time.monotonic()
+        if self.prev and now - self.at < .25:
+            return self.last
+        times, old = self._times(), self.prev
+        self.prev, self.at = times, now
+        self.last = None if not old or len(old) != len(times) else [
+            min(100.0, max(0.0, 100 * (1 - (i - i0) / max(t - t0, 1))))
+            for (i, t), (i0, t0) in zip(times, old)]
+        return self.last
+
+    def forget(self):
+        self.prev = self.last = None
+
+
 _ip = C.WinDLL("iphlpapi")
+
+
+class _Adapter(C.Structure):  # MIB_IF_ROW2
+    _fields_ = [
+        ("luid", C.c_ulonglong), ("index", W.ULONG), ("guid", C.c_byte * 16),
+        ("alias", W.WCHAR * 257), ("description", W.WCHAR * 257), ("address_size", W.ULONG),
+        ("address", C.c_byte * 32), ("permanent", C.c_byte * 32), ("mtu", W.ULONG),
+        ("type", W.ULONG), ("tunnel", C.c_int), ("media", C.c_int), ("medium", C.c_int),
+        ("access", C.c_int), ("direction", C.c_int), ("flags", C.c_ubyte), ("status", C.c_int),
+        ("admin", C.c_int), ("connected", C.c_int), ("network", C.c_byte * 16),
+        ("connection", C.c_int), ("link_out", C.c_ulonglong), ("link_in", C.c_ulonglong),
+        ("received", C.c_ulonglong), ("in_other", C.c_ulonglong * 8),
+        ("sent", C.c_ulonglong), ("out_other", C.c_ulonglong * 8)]
+
+
+def adapters():
+    """{адаптер: (принято, отправлено)} в байтах, только настоящие и подключённые.
+
+    Фильтры и VPN повторяют тот же трафик, поэтому их берём, только если настоящих нет."""
+    table = C.c_void_p()
+    if _ip.GetIfTable2(C.byref(table)):
+        return {}
+    try:
+        count = W.ULONG.from_address(table.value).value
+        rows = [r for r in (_Adapter * count).from_address(table.value + 8) if r.status == 1]
+        real = [r for r in rows if r.flags & 1]
+        if not real:
+            best = W.DWORD()
+            _ip.GetBestInterface(0x01010101, C.byref(best))
+            real = [r for r in rows if r.index == best.value]
+        return {r.luid: (r.received, r.sent) for r in real}
+    finally:
+        _ip.FreeMibTable(table)
+
+
+class Traffic:
+    """Скорость приёма и отдачи через все сетевые адаптеры."""
+
+    def __init__(self):
+        self.prev, self.at, self.last = None, 0, None
+
+    def read(self):
+        """(приём, отдача) в байтах в секунду или None, если сравнивать ещё не с чем."""
+        now = time.monotonic()
+        if self.prev is not None and now - self.at < .25:
+            return self.last
+        seen, old, dt = adapters(), self.prev, now - self.at
+        self.prev, self.at = seen, now
+        # только что подключённый адаптер и обнулённый счётчик скачка не дают
+        self.last = None if old is None else tuple(
+            sum(max(0, seen[k][i] - old[k][i]) for k in seen.keys() & old.keys()) / dt
+            for i in (0, 1))
+        return self.last
+
+    def forget(self):
+        self.prev = self.last = None
+
+
 _ip.IcmpCreateFile.restype = W.HANDLE
 _ip.IcmpCloseHandle.argtypes = [W.HANDLE]
 _ip.IcmpSendEcho.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.WORD, C.c_void_p,
