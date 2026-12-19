@@ -326,10 +326,7 @@ class Sampler:
             if p.name in COMPRESSED:
                 compressed += p.private
                 continue
-            old = self.prev.get(p.pid)
-            # Windows раздаёт pid заново: у нового процесса счётчик меньше старого
-            base = old.cpu if old and old.name == p.name and old.cpu <= p.cpu else 0
-            cpu[p.name] += 100 * (p.cpu - base) / d_total
+            cpu[p.name] += 100 * winstat.cpu_delta(p, self.prev.get(p.pid)) / d_total
             mem[p.name] += p.private
         self.prev = {p.pid: p for p in procs}
         used, size = winstat.memory()

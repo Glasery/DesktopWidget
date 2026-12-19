@@ -14,7 +14,7 @@ import winreg
 from collections import namedtuple
 from ctypes import wintypes as W
 
-Proc = namedtuple("Proc", "pid name cpu private")  # cpu: в единицах по 100 нс
+Proc = namedtuple("Proc", "pid name cpu private born")  # cpu: в единицах по 100 нс
 
 CPU_COUNT = os.cpu_count() or 1
 
@@ -55,11 +55,19 @@ def processes():
             key = pid, born  # имя не меняется, а читать его заново дорого
             name = names[key] = _names.get(key) or (
                 C.wstring_at(text, size // 2) if text else "System")
-            out.append(Proc(pid, name, user + kernel, private))
+            out.append(Proc(pid, name, user + kernel, private, born))
         if not step:
             _names = names
             return out
         off += step
+
+
+def cpu_delta(current, previous):
+    """Время ЦП с прошлого замера. Windows может выдать тот же PID даже одноимённой программе."""
+    if (previous is not None and current.pid == previous.pid and current.born == previous.born
+            and current.cpu >= previous.cpu):
+        return current.cpu - previous.cpu
+    return current.cpu
 
 
 def memory():
