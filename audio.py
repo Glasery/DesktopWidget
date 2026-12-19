@@ -1,4 +1,6 @@
-"""Громкость Windows (устройство вывода по умолчанию), без сторонних библиотек."""
+"""Громкость Windows (звук и микрофон по умолчанию), без сторонних библиотек.
+
+Сам микрофон при этом не включается: читается только его уровень в настройках Windows."""
 import ctypes as C
 import time
 import uuid
@@ -31,7 +33,8 @@ def _release(obj):
 class Volume:
     KEEP = 6  # с: поиск устройства - самая долгая часть, для показа хватит и такой давности
 
-    def __init__(self):
+    def __init__(self, mic=False):
+        self.flow = int(mic)  # 0 - куда звук выводится, 1 - откуда записывается
         _ole.CoInitialize(None)
         self.enum = C.c_void_p()
         _ole.CoCreateInstance(_CLSID_ENUM, None, 1, _IID_ENUM, C.byref(self.enum))
@@ -45,7 +48,7 @@ class Volume:
         if not self.enum:
             return
         try:
-            if not _call(self.enum, 4, (C.c_int, 0), (C.c_int, 1),
+            if not _call(self.enum, 4, (C.c_int, self.flow), (C.c_int, 1 - self.flow),
                          (C.c_void_p, C.addressof(dev))):
                 _call(dev, 3, (C.c_void_p, C.addressof(_IID_VOLUME)), (W.DWORD, 1),
                       (C.c_void_p, None), (C.c_void_p, C.addressof(self.vol)))
@@ -58,7 +61,7 @@ class Volume:
             _call(self.vol, index, *args, (C.c_void_p, None))
 
     def read(self):
-        """(громкость 0..1, выключен ли звук) или None, если выводить некуда."""
+        """(громкость 0..1, выключен ли звук) или None, если устройства нет."""
         level, mute = C.c_float(), W.BOOL()
         fresh = not self.vol or time.monotonic() - self.found > self.KEEP
         while True:
