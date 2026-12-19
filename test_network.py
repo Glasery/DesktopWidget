@@ -1,11 +1,12 @@
 import runpy
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import winstat
 
-Background = runpy.run_path(str(Path(__file__).with_name("widget.pyw")))["Background"]
+module = runpy.run_path(str(Path(__file__).with_name("widget.pyw")))
+Background = module["Background"]
 
 
 class PollTests(unittest.TestCase):
@@ -17,7 +18,7 @@ class PollTests(unittest.TestCase):
 
         self.scan = fake("disks", [])
         self.ping = fake("ping", 9)
-        fake("local_ip", "192.0.2.1")
+        self.local_ip = fake("local_ip", "192.0.2.1")
         self.worker = Background()
         self.scan.reset_mock()
 
@@ -53,3 +54,39 @@ class PollTests(unittest.TestCase):
         self.ping.side_effect = None
         w.step()
         self.assertEqual(w.network(), (True, 9, "192.0.2.1"))
+
+    def test_network_failure_does_not_stop_disk_updates(self):
+        w = self.worker
+        self.local_ip.side_effect = self.ping.side_effect = OSError("network down")
+        w.step()
+        self.assertEqual(w.network(), (True, None, None))
+        self.local_ip.side_effect = self.ping.side_effect = None
+        w.next_disk = w.next_net = 0
+        w.step()
+        self.assertEqual(self.scan.call_count, 2)
+        self.assertEqual(w.network(), (True, 9, "192.0.2.1"))
+
+    def test_hide_and_restore_between_samples(self):
+        w = Mock()
+        w.has.return_value = False
+        w.traffic = winstat.Traffic()
+        w.traffic.prev = {1: (1, 2)}
+        w.past = {"net": module["graphs"].History()}
+        w.past["net"].add(1, (100, 20))
+        w.data = {"now_net": (100, 20)}
+        sync = module["Widget"].sync_traffic
+        sync(w)
+        self.assertIsNone(w.traffic.prev)
+        self.assertIsNone(w.data["now_net"])
+        self.assertFalse(w.past["net"].points)
+        w.has.return_value = True
+        with patch.object(winstat, "adapters", return_value={1: (600, 40)}):
+            sync(w)
+        self.assertEqual(w.traffic.prev, {1: (600, 40)})
+        self.assertIsNone(w.data["now_net"])
+
+
+class AddressTests(unittest.TestCase):
+    def test_socket_creation_failure(self):
+        with patch.object(winstat.socket, "socket", side_effect=OSError):
+            self.assertIsNone(winstat.local_ip())

@@ -349,9 +349,9 @@ def ping(hosts=("1.1.1.1", "8.8.8.8"), timeout=1500):
 
 def local_ip():
     """Адрес этого ПК в сети. Сам запрос ничего в сеть не отправляет."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("1.1.1.1", 53))
             return s.getsockname()[0]
-        except OSError:
-            return None
+    except OSError:
+        return None

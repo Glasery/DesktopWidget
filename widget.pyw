@@ -399,7 +399,10 @@ class Background(threading.Thread):
         self.poll_net()
 
     def poll_disks(self):
-        self.disks = winstat.disks()
+        try:
+            self.disks = winstat.disks()
+        except OSError:
+            self.disks = []
 
     def poll_net(self):
         with self.lock:
@@ -407,7 +410,14 @@ class Background(threading.Thread):
                 return
             generation = self.generation
             self.next_net = time.monotonic() + 10
-        ip, ping = winstat.local_ip(), winstat.ping()
+        try:
+            ip = winstat.local_ip()
+        except OSError:
+            ip = None
+        try:
+            ping = winstat.ping()
+        except OSError:
+            ping = None
         with self.lock:
             # Пока ждали ответ, блок могли скрыть и открыть заново.
             if generation == self.generation:
@@ -947,11 +957,20 @@ class Widget(QWidget):
     def set_detail(self, detail, on):
         self.cfg["details"] = [k for k, *_ in DETAILS
                                if (on if k == detail else k in self.cfg["details"])]
-        if on and detail in ("speed", "net_line"):
-            self.traffic.read()  # точка отсчёта: скорость будет уже при следующем обновлении
+        if detail in ("speed", "net_line"):
+            self.sync_traffic()
         if on and detail == "cores":
             self.cores.read()
         self.reshape()
+
+    def sync_traffic(self):
+        if self.has("speed") or self.has("net_line"):
+            if self.traffic.prev is None:
+                self.traffic.read()  # точка отсчёта для следующего замера
+        else:
+            self.traffic.forget()
+            self.data["now_net"] = None
+            self.past["net"].clear()
 
     def set_graph(self, style):
         self.cfg["graph"] = style
@@ -992,6 +1011,8 @@ class Widget(QWidget):
         self.cfg["extra"] = [k for k in extra if seen[k]]
         self.cfg["hidden"] = hidden
         self.back.show_blocks(hidden)
+        if block == "net":
+            self.sync_traffic()
         self.data.update(self.devices())
         self.reshape()
         return True
