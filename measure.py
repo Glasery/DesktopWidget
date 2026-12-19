@@ -20,7 +20,7 @@ def snap():
 
 
 def label(p):
-    if p.pid in widget_pids and p.name.lower().startswith("python"):
+    if p.pid in widget_pids and (p.name.lower().startswith("python") or p.name.lower() == "desktopwidget.exe"):
         return "новый виджет"
     return {"sidebar.exe": "старые гаджеты (sidebar)",
             "wmiprvse.exe": "служба WMI (WmiPrvSE)"}.get(p.name.lower())

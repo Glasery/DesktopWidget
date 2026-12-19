@@ -47,6 +47,7 @@ except ImportError:
     pynvml = None
 
 FROZEN = getattr(sys, "frozen", False)  # собран в exe: настройки лежат рядом с ним
+CHECK_PORTABLE = FROZEN and sys.argv[1:] == ["--check-portable"]
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG = HERE / "config.json"
 NORMS = HERE / "norms.json"
@@ -945,6 +946,8 @@ class Widget(QWidget):
         self.arm_timer.timeout.connect(self.disarm)
         self.data = self.collect()
         self.fit()
+        if CHECK_PORTABLE:
+            return  # для первого кадра не нужны фоновый поток и перехватчик окон
         self.back.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -2171,6 +2174,22 @@ def heal_autostart():
 
 
 if __name__ == "__main__":
+    if CHECK_PORTABLE:
+        from tempfile import TemporaryDirectory
+
+        plugin = Path(sys._MEIPASS) / "PySide6/plugins/platforms/qwindows.dll"
+        if not plugin.is_file() or pynvml is None or HERE != Path(sys.executable).parent:
+            sys.exit(1)
+        with TemporaryDirectory() as temp:
+            CONFIG, NORMS = Path(temp) / "config.json", Path(temp) / "norms.json"
+            app = QApplication([sys.argv[0], "-platform", "windows"])
+            w = Widget()
+            w.hits.clear()
+            frame = w.grab()
+            if frame.isNull() or not w.hits or app.platformName() != "windows":
+                sys.exit(1)
+        sys.exit(0)
+
     mutex = kernel32.CreateMutexW(None, False, "DesktopWidget_single_instance")
     if C.get_last_error() == 183:  # уже запущен
         sys.exit()
