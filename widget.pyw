@@ -76,7 +76,13 @@ LINE = QColor(255, 255, 255, 28)
 TEXT, DIM = QColor(232, 234, 237), QColor(150, 156, 165)
 FAINT = QColor(255, 255, 255, 75)
 LEVELS = QColor(120, 200, 120), QColor(240, 180, 70), QColor(240, 95, 85)
-SECTION, SECTION_GAP = 10, 2  # полоски секциями
+# Индикаторы: вид, сколько секций на всю ширину (0 - сплошная), название
+METERS = (("solid", 0, "Сплошная полоска"), ("zones", 0, "Сплошная с цветными зонами"),
+          ("large", 10, "Крупные секции"), ("medium", 18, "Средние секции"),
+          ("small", 26, "Мелкие секции"), ("dashes", 42, "Штрихи"))
+SECTIONS, SECTION_GAP = {key: count for key, count, _ in METERS}, 2
+THICKNESS = ((2, "Толщина: тонкая"), (4, "Толщина: обычная"), (7, "Толщина: толстая"),
+             (10, "Толщина: очень толстая"))
 TINTS = None, QColor(240, 180, 70, 45), QColor(240, 95, 85, 70)
 LEFT, CENTER, RIGHT = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
 
@@ -337,6 +343,7 @@ class Sampler:
             "cpu": 0.0 if d_total == math.inf else max(0.0, 100 * (1 - d_idle / d_total)),
             "freq": self.freq.read(),
             "cpu_top": top(cpu, cpu_flags, lambda v: num(v) + "%"),
+            "cpu_parts": sorted((round(v, 1) for v in cpu.values()), reverse=True)[:TOP_MAX],
             "mem": (used, size),
             "mem_top": top(mem, mem_flags, fmt_mb),
             "compressed": compressed,
@@ -804,7 +811,8 @@ class Widget(QWidget):
                     "lang": None, "clock": None,
                     "hidden": [], "extra": [], "compact": False,
                     "top_cpu": 5, "top_memory": 5,
-                    "details": [], "unit": None, "sections": False}
+                    "details": [], "unit": None, "graph": "line",
+                    "meter": "solid", "thickness": 4, "rest": False, "ip": True}
         try:
             # настройкам, в которых языка ещё нет: тогда виджет был только русским
             self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
@@ -812,8 +820,16 @@ class Widget(QWidget):
             pass
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
+        if self.cfg.pop("sections", False):  # прежняя галочка «Полоски секциями»
+            self.cfg.update(meter="medium", thickness=7)
+        if self.cfg["meter"] not in SECTIONS:
+            self.cfg["meter"] = "solid"
+        if self.cfg["thickness"] not in dict(THICKNESS):
+            self.cfg["thickness"] = 4
         self.cfg["lang"] = lang.use(self.cfg["lang"])
         self.cfg["clock"] = clocks.known(self.cfg["clock"])
+        if self.cfg["graph"] not in dict(graphs.STYLES):
+            self.cfg["graph"] = "line"
         if self.cfg["unit"] not in dict(UNITS):
             self.cfg["unit"] = "bits"
         self.settle()
@@ -897,6 +913,11 @@ class Widget(QWidget):
             self.cores.read()
         self.reshape()
 
+    def set_graph(self, style):
+        self.cfg["graph"] = style
+        self.save()
+        self.update()
+
     def set_unit(self, unit):
         self.cfg["unit"] = unit
         self.reshape()
@@ -948,10 +969,15 @@ class Widget(QWidget):
         self.cfg["top_" + block] = count
         self.reshape()
 
-    def set_sections(self, on):
-        self.cfg["sections"] = on
-        self.save()
-        self.update()
+    def set_row(self, name, on):
+        """Необязательные строки: rest - «Остальное», ip - «Локальный IP»."""
+        self.cfg[name] = on
+        self.reshape()
+
+    def set_meter(self, name, value):
+        """name: meter - вид индикаторов, thickness - толщина."""
+        self.cfg[name] = value
+        self.reshape()
 
     def set_compact(self, on):
         self.cfg["compact"] = on
@@ -996,8 +1022,9 @@ class Widget(QWidget):
         compact: не растягивать списки программ на всю высоту экрана."""
         room = self.curtain.room().height() - 2 * EDGE
         key = (room, tuple(self.cfg["hidden"]), tuple(self.cfg["extra"]), self.cfg["clock"],
-               tuple(self.cfg["details"]), self.cfg["compact"], self.cfg["top_cpu"],
-               self.cfg["top_memory"], bool(self.data["gpu"]), bool(self.gpu.other),
+               tuple(self.cfg["details"]), self.cfg["thickness"], self.cfg["rest"],
+               self.cfg["ip"], self.cfg["compact"], self.cfg["top_cpu"], self.cfg["top_memory"],
+               bool(self.data["gpu"]), bool(self.gpu.other),
                self.data["volume"] is None, len(self.data["disks"]))
         if key == self.layout_key:
             return
@@ -1010,6 +1037,7 @@ class Widget(QWidget):
                 for x in ("memory", "cpu") if self.shows(x)}
         tops = {x: min(TOP_MIN, n) for x, n in want.items()}
         least = sum(tops.values())
+        bare += ROW * bool(self.cfg["rest"] and want.get("cpu"))
         self.k = min(1.0, room / (bare + ROW * (least + min(disks, DISKS_MIN))))
         lines = int((room / self.k - bare) / ROW + .001)
         self.disk_n = min(disks, lines - least)
@@ -1198,21 +1226,29 @@ class Widget(QWidget):
         p.drawRoundedRect(rect, radius, radius)
 
     def bar_line(self, p, x, y, w, pct, color, limits, dim=False):
-        """Полоска вокруг линии y: сплошная цвета color или секции, где жёлтые и красные -
-        только те, что лежат за границами limits."""
-        if not self.cfg["sections"]:
-            self.box(p, QRectF(x, y - 2, w, 4), LINE, 2)
+        """Полоска вокруг линии y: сплошная цвета color или зоны либо секции, где жёлтые
+        и красные - только те части, что лежат за границами limits."""
+        kind, h = self.cfg["meter"], self.cfg["thickness"]
+        y, pct = y - h // 2, min(pct, 100)
+        if kind == "solid":
+            self.box(p, QRectF(x, y, w, h), LINE, h / 2)
             if pct > 0:
-                self.box(p, QRectF(x, y - 2, w * min(pct, 100) / 100, 4), color, 2)
+                self.box(p, QRectF(x, y, w * pct / 100, h), color, h / 2)
             return
-        count = round((w + SECTION_GAP) / (SECTION + SECTION_GAP))
-        step = (w + SECTION_GAP) / count
-        groups = {}
-        for i in range(count):
-            at = 100 * (i + .5) / count
-            groups.setdefault((level(at, limits), at <= pct), []).append(
-                QRectF(left := round(x + i * step), y - 3,
-                       round(x + (i + 1) * step) - SECTION_GAP - left, 7))
+        groups = {}  # (уровень, горит ли): прямоугольники
+        if kind == "zones":
+            stops = sorted({0, *limits, pct, 100})
+            for a, b in zip(stops, stops[1:]):
+                groups.setdefault((level(a, limits), b <= pct), []).append(
+                    QRectF(x + w * a / 100, y, w * (b - a) / 100, h))
+        else:
+            size = (INNER + SECTION_GAP) / SECTIONS[kind]  # у громкости секции такие же
+            count = round((w + SECTION_GAP) / size)
+            step = (w + SECTION_GAP) / count
+            for i in range(count):
+                at, left = 100 * (i + .5) / count, round(x + i * step)
+                groups.setdefault((level(at, limits), at <= pct), []).append(
+                    QRectF(left, y, round(x + (i + 1) * step) - SECTION_GAP - left, h))
         p.setPen(Qt.NoPen)
         for (lvl, lit), rects in groups.items():
             shade = QColor(DIM if dim else LEVELS[lvl])
@@ -1225,14 +1261,15 @@ class Widget(QWidget):
         """Заголовок блока. alert подсвечивает весь блок вместе с rows строками под ним."""
         p.setPen(QPen(LINE, 1))
         p.drawLine(PAD, y, WIDTH - PAD, y)
-        h = 30 if pct is None else 40
+        more = max(0, self.cfg["thickness"] - 7)  # самой толстой полоске нужно место
+        h = 30 if pct is None else 40 + more
         if alert:
             self.box(p, QRectF(5, y + 5, WIDTH - 10, h + rows * ROW), TINTS[alert], 7)
         self.put(p, y + 10, 18, title, TEXT, self.f_head)
         self.put(p, y + 10, 18, value, value_color or TEXT, self.f_head, RIGHT)
         if pct is not None:
             # от 1% виден хотя бы кружок или одна секция
-            self.bar_line(p, PAD, y + 33, INNER, max(pct, 2) if pct >= 1 else 0,
+            self.bar_line(p, PAD, y + 33 + more, INNER, max(pct, 2) if pct >= 1 else 0,
                           LEVELS[lvl], limits)
         return y + h
 
@@ -1324,16 +1361,24 @@ class Widget(QWidget):
         y = self.head(p, y, tr("Процессор"), f"{freq}{num(d['cpu'])}%", d["cpu"],
                       level(d["cpu"], CPU_LOAD))
         if self.has("cpu_line"):
-            y = self.draw_line(p, y, "cpu")
+            y = self.draw_line(p, y, "cpu", CPU_LOAD)
         if self.has("cores") and self.cores.count:
             spots = graphs.cells(PAD, y + 2, INNER, self.cores.count)
-            graphs.cores(p, spots, self.past["cores"], ACCENT)
+            graphs.cores(p, spots, self.past["cores"], ACCENT, self.cfg["graph"],
+                         (CPU_LOAD, LEVELS))
             for i, spot in enumerate(spots):
                 now = num(d["now_cores"][i], 0) if d["now_cores"] else "—"
                 self.hits.append((spot, None, tr("Логическое ядро {}: {}%").format(i + 1, now)))
             y = spots[-1].bottom() + 7
-        self.rows(p, y, d["cpu_top"][:self.cpu_n])
-        return y + ROW * self.cpu_n + GAP
+        y = self.rows(p, y, d["cpu_top"][:self.cpu_n])
+        if self.cpu_n and self.cfg["rest"]:
+            # программа, которая закрылась между опросами, есть только в общей нагрузке
+            rest = max(0.0, round(d["cpu"], 1) - sum(d["cpu_parts"][:self.cpu_n]))
+            y = self.rows(p, y, [(
+                tr("Остальное"), f"{num(rest)}%", 0,
+                tr("Процессы ниже в списке, сама Windows и программы,\n"
+                   "которые закрылись между обновлениями"))])
+        return y + GAP
 
     def draw_memory(self, p, y):
         d = self.data
@@ -1343,14 +1388,14 @@ class Widget(QWidget):
                       f"{num(used / 2**30)} / {size / 2**30:.0f} {tr('ГБ')}", pct,
                       level(pct, MEM_LOAD), limits=MEM_LOAD)
         if self.has("memory_line"):
-            y = self.draw_line(p, y, "memory")
+            y = self.draw_line(p, y, "memory", MEM_LOAD)
         self.rows(p, y, d["mem_top"][:self.mem_n])
         return y + ROW * self.mem_n + GAP
 
-    def draw_line(self, p, y, name):
+    def draw_line(self, p, y, name, limits):
         """График в процентах: процессор или память."""
         rect, past = QRectF(PAD, y + 2, INNER, graphs.HEIGHT), self.past[name]
-        graphs.plot(p, rect, past, [(0, ACCENT)])
+        graphs.plot(p, rect, past, [(0, ACCENT)], 100, self.cfg["graph"], (limits, LEVELS))
         if seen := past.seen():
             self.hits.append((rect, None, tr("За {} мин: в среднем {}%, пик {}%").format(
                 graphs.SPAN // 60, num(sum(seen) / len(seen), 0), num(max(seen), 0))))
@@ -1368,7 +1413,8 @@ class Widget(QWidget):
                  DIM, self.f_small, RIGHT)
         rect = QRectF(PAD, y + graphs.CAPTION + 2, INNER, graphs.HEIGHT)
         # отдача под приёмом: он обычно важнее
-        graphs.plot(p, rect, past, [(1, UP), (0, DOWN)], max(QUIET, 1.05 * max(peaks)))
+        graphs.plot(p, rect, past, [(1, UP), (0, DOWN)], max(QUIET, 1.05 * max(peaks)),
+                    self.cfg["graph"])
         self.hits.append((rect, None, tr("За {} мин\nПриём: пик {}\nОтдача: пик {}").format(
             graphs.SPAN // 60, *(fmt_speed(x, unit) for x in peaks))))
         return rect.bottom() + 7
@@ -1431,7 +1477,7 @@ class Widget(QWidget):
         graph, speed = self.has("net_line"), self.has("speed")
         tall = (graphs.CAPTION + graphs.HEIGHT + 9) / ROW if graph else 0
         y = self.head(p, y, tr("Интернет"), value, alert=2 if offline else 0,
-                      rows=1 + 2 * speed + tall,
+                      rows=self.cfg["ip"] + 2 * speed + tall,
                       value_color=LEVELS[2] if offline else LEVELS[0] if ready else DIM)
         if graph:
             y = self.draw_traffic(p, y)
@@ -1440,8 +1486,9 @@ class Widget(QWidget):
             now = self.data["now_net"]
             items = [(tr(name), fmt_speed(now[i], self.cfg["unit"]) if now else "…")
                      for i, name in enumerate(("Приём", "Отдача"))]
-        return self.rows(p, y, items + [
-            (tr("Локальный IP"), ip or (tr("нет сети") if ready else "…"))]) + GAP
+        if self.cfg["ip"]:
+            items.append((tr("Локальный IP"), ip or (tr("нет сети") if ready else "…")))
+        return self.rows(p, y, items) + GAP
 
     def draw_volume(self, p, y):
         vol = self.data["volume"]
@@ -1813,6 +1860,15 @@ class Widget(QWidget):
             a.setEnabled(self.shows(block))  # живёт внутри блока, без него негде показать
             toggles[block].toggled.connect(a.setEnabled)
             a.toggled.connect(lambda on, key=key: self.set_detail(key, on))
+        views = StayMenu(tr("Вид графиков"), details)
+        details.addMenu(views)
+        group = QActionGroup(views)
+        for style, title in graphs.STYLES:
+            a = views.addAction(tr(title))
+            a.setCheckable(True)
+            a.setChecked(style == self.cfg["graph"])
+            a.triggered.connect(lambda _=False, style=style: self.set_graph(style))
+            group.addAction(a)
         units = StayMenu(tr("Единицы скорости"), details)
         details.addMenu(units).setEnabled(self.shows("net"))
         toggles["net"].toggled.connect(units.menuAction().setEnabled)
@@ -1825,6 +1881,15 @@ class Widget(QWidget):
             a.setChecked(unit == self.cfg["unit"])
             a.triggered.connect(lambda _=False, unit=unit: self.set_unit(unit))
             group.addAction(a)
+
+        for name, block, title in (("rest", "cpu", "Строка «Остальное» у процессора"),
+                                   ("ip", "net", "Строка «Локальный IP»")):
+            a = blocks.addAction(tr(title))
+            a.setCheckable(True)
+            a.setChecked(self.cfg[name])
+            a.setEnabled(self.shows(block))
+            toggles[block].toggled.connect(a.setEnabled)
+            a.toggled.connect(lambda on, name=name: self.set_row(name, on))
 
         buttons = StayMenu(tr("Кнопки внизу"), menu)
         menu.addMenu(buttons).setEnabled(self.shows("buttons"))
@@ -1861,11 +1926,22 @@ class Widget(QWidget):
             a.triggered.connect(lambda _=False, name=name: self.set_theme(name))
             colors.addAction(a)
 
-        check(tr("Полоски секциями"), self.cfg["sections"], self.set_sections)
+        meters = StayMenu(tr("Индикаторы"), menu)
+        menu.addMenu(meters)
+        for name, choices in (("meter", [(key, title) for key, _, title in METERS]),
+                              ("thickness", THICKNESS)):
+            group = QActionGroup(meters)
+            for value, title in choices:
+                a = meters.addAction(tr(title))
+                a.setCheckable(True)
+                a.setChecked(value == self.cfg[name])
+                a.triggered.connect(lambda _=False, n=name, v=value: self.set_meter(n, v))
+                group.addAction(a)
+            meters.addSeparator()
 
         speed = menu.addMenu(tr("Обновлять каждые"))
         group = QActionGroup(speed)
-        for s in (1, 2, 5, 10):
+        for s in (1, 2, 3, 5, 10):
             a = speed.addAction(tr("{} с").format(s))
             a.setCheckable(True)
             a.setChecked(s == self.cfg["interval"])

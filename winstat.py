@@ -7,33 +7,21 @@ import ctypes as C
 import os
 import shutil
 import socket
+import struct
 import time
 import uuid
 import winreg
 from collections import namedtuple
 from ctypes import wintypes as W
 
-Proc = namedtuple("Proc", "pid name cpu private ws")  # cpu: в единицах по 100 нс
+Proc = namedtuple("Proc", "pid name cpu private")  # cpu: в единицах по 100 нс
 
 CPU_COUNT = os.cpu_count() or 1
 
 
-class _UStr(C.Structure):
-    _fields_ = [("Length", W.USHORT), ("MaximumLength", W.USHORT), ("Buffer", C.c_void_p)]
-
-
-class _SPI(C.Structure):
-    _fields_ = [
-        ("NextEntryOffset", W.ULONG), ("NumberOfThreads", W.ULONG),
-        ("WorkingSetPrivateSize", C.c_longlong), ("HardFaultCount", W.ULONG),
-        ("NumberOfThreadsHighWatermark", W.ULONG), ("CycleTime", C.c_ulonglong),
-        ("CreateTime", C.c_longlong), ("UserTime", C.c_longlong), ("KernelTime", C.c_longlong),
-        ("ImageName", _UStr), ("BasePriority", W.LONG),
-        ("UniqueProcessId", C.c_void_p), ("InheritedFrom", C.c_void_p),
-        ("HandleCount", W.ULONG), ("SessionId", W.ULONG), ("UniqueProcessKey", C.c_size_t),
-        ("PeakVirtualSize", C.c_size_t), ("VirtualSize", C.c_size_t), ("PageFaultCount", W.ULONG),
-        ("PeakWorkingSetSize", C.c_size_t), ("WorkingSetSize", C.c_size_t),
-    ]
+# SYSTEM_PROCESS_INFORMATION, только нужное: отступ до следующего, своя память, когда запущен,
+# время в программе и в ядре, длина и адрес имени, номер
+_PROC = struct.Struct("<I4xq16xqqqH6xQ8xQ")
 
 
 class _MemStatus(C.Structure):
@@ -46,11 +34,12 @@ _nt.argtypes = [W.ULONG, C.c_void_p, W.ULONG, C.POINTER(W.ULONG)]
 _nt.restype = C.c_ulong
 _k32 = C.WinDLL("kernel32", use_last_error=True)
 _buf = C.create_string_buffer(1 << 20)
+_names = {}  # (номер, когда запущен): имя
 
 
 def processes():
     """Список всех процессов, кроме «бездействия системы» (pid 0)."""
-    global _buf
+    global _buf, _names
     need = W.ULONG()
     while True:
         st = _nt(5, _buf, len(_buf), C.byref(need))
@@ -59,18 +48,18 @@ def processes():
         if st != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
             raise OSError(f"NtQuerySystemInformation: 0x{st:08X}")
         _buf = C.create_string_buffer(max(need.value, len(_buf)) + (1 << 18))
-    out, off = [], 0
+    out, off, names = [], 0, {}
     while True:
-        p = _SPI.from_buffer(_buf, off)
-        pid = p.UniqueProcessId or 0
+        step, private, born, user, kernel, size, text, pid = _PROC.unpack_from(_buf, off)
         if pid:
-            n = p.ImageName
-            name = C.wstring_at(n.Buffer, n.Length // 2) if n.Buffer else "System"
-            out.append(Proc(pid, name, p.UserTime + p.KernelTime,
-                            p.WorkingSetPrivateSize, p.WorkingSetSize))
-        if not p.NextEntryOffset:
+            key = pid, born  # имя не меняется, а читать его заново дорого
+            name = names[key] = _names.get(key) or (
+                C.wstring_at(text, size // 2) if text else "System")
+            out.append(Proc(pid, name, user + kernel, private))
+        if not step:
+            _names = names
             return out
-        off += p.NextEntryOffset
+        off += step
 
 
 def memory():
