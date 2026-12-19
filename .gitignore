@@ -1,6 +1,7 @@
 .venv/
-dist/
 __pycache__/
+build/
+dist/
 # своё на каждом компьютере
 config.json
 norms.json
