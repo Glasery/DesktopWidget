@@ -92,7 +92,7 @@ LEFT, CENTER, RIGHT = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
 GPU_TEMP = 80, 87
 CPU_LOAD = 60, 85
 MEM_LOAD = 75, 90
-DISK_LOW = 50 * 2**30, 10 * 2**30  # жёлтый: свободно < 50 ГБ и < 10% или просто < 10 ГБ
+DISK_LOW = 50 * 2**30, 10 * 2**30
 
 MONTHS = ("Январь Февраль Март Апрель Май Июнь Июль Август Сентябрь "
           "Октябрь Ноябрь Декабрь")
@@ -201,7 +201,18 @@ def fmt_mb(n):
 
 def fmt_disk(n):
     gb = n / 2**30
-    return f"{num(gb / 1024)} {tr('ТБ')}" if gb >= 1000 else f"{gb:.0f} {tr('ГБ')}"
+    if gb < 1:
+        mb = n / 2**20
+        return f"{'<1' if 0 < mb < 1 else round(mb)} {tr('МБ')}"
+    if gb >= 1000:
+        return f"{num(gb / 1024)} {tr('ТБ')}"
+    return f"{num(gb) if gb < 100 else round(gb)} {tr('ГБ')}"
+
+
+def disk_low(disk):
+    _, free, total = disk
+    # На небольшом разделе абсолютный порог сам по себе даёт ложную тревогу.
+    return free < DISK_LOW[0] and (free < total / 10 or free < min(DISK_LOW[1], total / 5))
 
 
 def fmt_speed(rate, unit):
@@ -1575,17 +1586,13 @@ class Widget(QWidget):
                       (tr("Файл подкачки"), page)]
             title = "Подкачка и диски" if self.shows("disks") else "Подкачка"
 
-        def low(disk):
-            _, free, total = disk
-            return free < DISK_LOW[1] or (free < DISK_LOW[0] and free < total / 10)
-
         # Влезли не все: сначала те, где кончается место, но по-прежнему в порядке букв
-        shown = sorted(sorted(d["disks"], key=low, reverse=True)[:self.disk_n])
+        shown = sorted(sorted(d["disks"], key=disk_low, reverse=True)[:self.disk_n])
         extra = len(d["disks"]) - len(shown)
         for disk in shown:
             name, free, total = disk
             a, b = fmt_disk(free), fmt_disk(total)
-            items.append((tr("Диск {}:").format(name), f"{a} / {b}", int(low(disk)),
+            items.append((tr("Диск {}:").format(name), f"{a} / {b}", int(disk_low(disk)),
                           tr("Свободно {} из {} ({}%)").format(a, b, round(100 * free / total))))
         y = self.head(p, y, tr(title), tr("ещё {}").format(extra) if extra and self.disk_n else "")
         return self.rows(p, y, items) + self.gap

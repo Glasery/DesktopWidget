@@ -219,6 +219,7 @@ class CardCounters:
 def disks():
     """[(буква, свободно, всего)] для несъёмных дисков."""
     out, mask = [], _k32.GetLogicalDrives()
+    aliases = {}
     for i in range(26):
         root = f"{chr(65 + i)}:\\"
         if mask >> i & 1 and _k32.GetDriveTypeW(C.c_wchar_p(root)) == 3:
@@ -228,7 +229,12 @@ def disks():
                 continue
             if u.total:
                 out.append((root[0], u.free, u.total))
-    return out
+                # SUBST может показывать папку того же тома под второй буквой.
+                drive = os.path.splitdrive(os.path.realpath(root))[0].upper()
+                if drive and drive != root[:2]:
+                    aliases[root[0]] = drive
+    volumes = {(letter + ":", total) for letter, _, total in out if letter not in aliases}
+    return [disk for disk in out if (aliases.get(disk[0]), disk[2]) not in volumes]
 
 
 class _Core(C.Structure):
