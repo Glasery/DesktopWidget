@@ -1577,6 +1577,9 @@ class Widget(QWidget):
         pos = pos / self.k
         for rect, key, tip in self.hits:
             if rect.contains(pos):
+                # QRectF включает нижнюю границу, а с неё уже начинается строка микрофона.
+                if key in ("volume", "mute volume") and self.cfg["mic"] and pos.y() == rect.bottom():
+                    continue
                 return key, tip
         return None, ""
 
