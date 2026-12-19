@@ -44,7 +44,7 @@ class AutostartTests(unittest.TestCase):
         self.registry.DeleteValue.assert_called_once()
 
     def test_frozen_copy_matches_only_its_exe(self):
-        with patch.object(sys, "frozen", True, create=True):
+        with patch.dict(self.toggle.__globals__, FROZEN=True):
             self.assertFalse(self.enabled())
             self.query.return_value = (f'"{sys.executable}"', self.registry.REG_SZ)
             self.assertTrue(self.enabled())

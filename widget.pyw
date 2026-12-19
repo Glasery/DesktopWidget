@@ -2006,13 +2006,15 @@ def read_autostart():
         return None
 
 
+def startup_command():
+    if FROZEN:
+        return f'"{sys.executable}"'
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{exe}" "{Path(__file__).resolve()}"'
+
+
 def owns_autostart(command):
-    if getattr(sys, "frozen", False):
-        expected = f'"{sys.executable}"'
-    else:
-        exe = Path(sys.executable).with_name("pythonw.exe")
-        expected = f'"{exe}" "{Path(__file__).resolve()}"'
-    return bool(command) and command.strip().casefold() == expected.casefold()
+    return bool(command) and command.strip().casefold() == startup_command().casefold()
 
 
 def autostart_on():
@@ -2030,9 +2032,7 @@ def set_autostart(on):
             return
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
-            exe = Path(sys.executable).with_name("pythonw.exe")
-            command = f'"{sys.executable}"' if FROZEN else f'"{exe}" "{Path(__file__).resolve()}"'
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, command)
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)
