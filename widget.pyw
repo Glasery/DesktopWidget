@@ -354,10 +354,20 @@ class Sampler:
 class Background(threading.Thread):
     """Пинг и диски могут ждать ответа, поэтому они в стороне от окна."""
 
+    @property
+    def disks(self):
+        return self._disks
+
+    @disks.setter
+    def disks(self, rows):
+        old, self._disks = self._disks, rows
+        if self.disks_changed and {r[0] for r in old} != {r[0] for r in rows}:
+            self.disks_changed()
+
     def __init__(self, disks_changed=None):
         super().__init__(daemon=True)
         self.ping = self.ip = None
-        self.ready, self.disks = False, []
+        self.ready, self._disks = False, []
         self.disks_changed = disks_changed
         self.hidden, self.wake = (), threading.Event()  # скрытое не опрашиваем
 
@@ -369,19 +379,10 @@ class Background(threading.Thread):
 
     def step(self):
         if "disks" not in self.hidden:
-            self.poll_disks()
+            self.disks = winstat.disks()
         if "net" not in self.hidden:
-            self.poll_net()
-
-    def poll_disks(self):
-        count = len(self.disks)
-        self.disks = winstat.disks()
-        if self.disks_changed and len(self.disks) != count:
-            self.disks_changed()
-
-    def poll_net(self):
-        self.ip, self.ping = winstat.local_ip(), winstat.ping()
-        self.ready = True
+            self.ip, self.ping = winstat.local_ip(), winstat.ping()
+            self.ready = True
 
 
 # --- шторка -------------------------------------------------------------------
@@ -957,6 +958,8 @@ class Widget(QWidget):
         if on and block in ICONS and not self.shows(block) \
                 and sum(self.shows(k) for k in ICONS) >= IN_ROW * BUTTON_ROWS:
             return False
+        if block == "disks" and not on:
+            self.back.disks = []
         if not on and block in ("buttons", self.armed):
             self.disarm()  # вопрос о перезагрузке исчезает вместе с кнопкой
         seen = {k: on if k == block else self.shows(k) for k, *_ in BLOCKS + BUTTONS}
