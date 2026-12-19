@@ -30,11 +30,23 @@ def _gb(x):
 class Norms:
     def __init__(self, path):
         self.path, self.fast, self.saved = path, {}, time.time()
-        try:  # имя: [обычный ЦП %, обычная память, сколько секунд видели, когда видели]
-            self.db = {k: list(map(float, v))
-                       for k, v in json.loads(path.read_text("utf-8")).items() if len(v) == 4}
-        except (OSError, ValueError, TypeError, AttributeError):
-            self.db = {}
+        self.db = {}
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        for name, row in data.items():
+            # [обычный ЦП %, обычная память, сколько секунд видели, когда видели]
+            if not isinstance(row, list) or len(row) != 4:
+                continue
+            if not all(type(v) in (int, float) and 0 <= v < math.inf for v in row):
+                continue
+            cpu, mem, seconds, last = row
+            if (cpu <= 100 and mem < 2**64 and seconds <= self.saved
+                    and self.saved - FORGET < last <= self.saved + 1):
+                self.db[name] = row
 
     def update(self, dt, cpu, mem, ram):
         """cpu: {имя: % ЦП}, mem: {имя: байты}. Возвращает два словаря {имя: (уровень, почему)}."""
@@ -45,7 +57,9 @@ class Norms:
             m = mem[name]
             f = self.fast.get(name, 0.0)
             f = fast[name] = f + k * (c - f)
-            r = self.db.setdefault(name, [c, float(m), 0.0, now])
+            r = self.db.get(name)
+            if r is None or now - r[3] >= FORGET:
+                r = self.db[name] = [c, float(m), 0.0, now]
             learned = r[2] >= LEARN
 
             if f >= CPU_HEAVY:
