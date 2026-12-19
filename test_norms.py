@@ -33,3 +33,31 @@ class HistoryTests(unittest.TestCase):
             _, flags = norms.update(1, {"app": 0}, {"app": 2**30}, 16 * 2**30)
         self.assertFalse(flags)
         self.assertEqual(norms.db["app"][2], 1)
+
+    def test_read_error_protects_original_until_reload(self):
+        raw = json.dumps({"app": [1, 200, 900, self.now]}).encode()
+        self.path.write_bytes(raw)
+        with patch.object(Path, "read_bytes", side_effect=PermissionError):
+            norms = Norms(self.path)
+        norms.update(1, {"new": 1}, {"new": 5}, 1024)
+        norms.save()
+        self.assertEqual(self.path.read_bytes(), raw)
+        restored = Norms(self.path)
+        self.assertIn("app", restored.db)
+        restored.db.clear()
+        restored.save()
+        self.assertEqual(self.path.read_bytes(), b"{}")
+
+    def test_invalid_file_is_backed_up_before_reset(self):
+        self.path.write_bytes(b"\xffbroken")
+        Norms(self.path).save()
+        backup, = self.path.parent.glob("*.bak")
+        self.assertEqual(backup.read_bytes(), b"\xffbroken")
+        self.assertEqual(self.path.read_bytes(), b"{}")
+
+    def test_failed_backup_prevents_write(self):
+        self.path.write_bytes(b"[]")
+        with patch("norms.NamedTemporaryFile", side_effect=PermissionError):
+            norms = Norms(self.path)
+        norms.save()
+        self.assertEqual(self.path.read_bytes(), b"[]")

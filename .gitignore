@@ -6,3 +6,4 @@ norms.json
 norms.tmp
 widget.pid
 *.lnk
+norms*.json.*.bak
