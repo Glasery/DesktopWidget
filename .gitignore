@@ -1,4 +1,5 @@
 .venv/
+dist/
 __pycache__/
 # своё на каждом компьютере
 config.json

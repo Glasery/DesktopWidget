@@ -20,6 +20,14 @@
 
 ## Установка
 
+### Без установки Python (Windows x64)
+
+Если в разделе [Releases](https://github.com/Glasery/DesktopWidget/releases) есть `DesktopWidget-win-x64.zip`, распакуйте всю папку в доступное для записи место и запустите `DesktopWidget.exe`. Оставьте папку `_internal` рядом с программой. Настройки и история сохраняются рядом с EXE. Для обновления закройте виджет, замените EXE и папку `_internal`, сохранив свои JSON-файлы.
+
+Для самостоятельной сборки в чистом окружении Python 3.13 x64 выполните `python -m pip install -r requirements-build.txt`, затем `python build_portable.py`. Готовый ZIP появится в `dist`. В GitHub Actions сборку можно запустить вручную. При публикации релиза архив добавляется к нему после проверки запуска.
+
+### Из исходников
+
 1. Установите 64-разрядный [Python](https://www.python.org/downloads/) 3.10 или новее.
 2. Скачайте этот репозиторий: **Code → Download ZIP**, и распакуйте в любую папку.
 3. Запустите `setup.bat`. Он скачает библиотеки, создаст ярлык `Start widget` и запустит виджет.

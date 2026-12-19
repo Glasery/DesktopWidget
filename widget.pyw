@@ -46,7 +46,8 @@ try:
 except ImportError:
     pynvml = None
 
-HERE = Path(__file__).resolve().parent
+FROZEN = getattr(sys, "frozen", False)
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG = HERE / "config.json"
 NORMS = HERE / "norms.json"
 PID_FILE = HERE / "widget.pid"
@@ -1977,12 +1978,17 @@ def autostart_on():
         return False
 
 
+def startup_command():
+    if FROZEN:
+        return f'"{sys.executable}"'
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{exe}" "{Path(__file__).resolve()}"'
+
+
 def set_autostart(on):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
-            exe = Path(sys.executable).with_name("pythonw.exe")
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ,
-                              f'"{exe}" "{Path(__file__).resolve()}"')
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)
@@ -2002,13 +2008,19 @@ def heal_autostart():
 
 
 if __name__ == "__main__":
+    if FROZEN and sys.argv[1:] == ["--check-portable"]:
+        # Проверяем загрузку Qt и библиотек без автозапуска, опроса сети и записи настроек.
+        app = QApplication([sys.argv[0], "-platform", "offscreen"])
+        frame = QWidget().grab()
+        sys.exit(int(frame.isNull() or pynvml is None or HERE != Path(sys.executable).parent))
+
     mutex = kernel32.CreateMutexW(None, False, "DesktopWidget_single_instance")
     if C.get_last_error() == 183:  # уже запущен
         sys.exit()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     # python из .venv - это пара процессов: маленький загрузчик и сам виджет
-    pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
+    pids = [os.getpid()] + ([os.getppid()] if not FROZEN and sys.prefix != sys.base_prefix else [])
     try:
         PID_FILE.write_text(" ".join(map(str, pids)))
     except OSError:  # папка только для чтения
