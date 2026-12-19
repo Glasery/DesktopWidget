@@ -1807,7 +1807,9 @@ class Widget(QWidget):
                "Сначала отключите одну из лишних.").format(IN_ROW * BUTTON_ROWS, IN_ROW)).exec())
 
     def keyPressEvent(self, e):
-        if e.key() == Qt.Key_F10 and not e.modifiers():
+        if e.key() == Qt.Key_Escape and self.armed:
+            self.disarm()
+        elif e.key() == Qt.Key_F10 and not e.modifiers():
             if not e.isAutoRepeat():
                 self.open_menu()
         else:
@@ -1816,16 +1818,21 @@ class Widget(QWidget):
     def contextMenuEvent(self, e):
         self.open_menu(None if e.reason() == QContextMenuEvent.Keyboard else e.globalPos())
 
+    def refresh_actions(self, actions):
+        """Галочки в StayMenu меняют панель, не закрывая меню."""
+        actions.clear()
+        for key, _, tip in self.bar():
+            actions.addAction(tr(tip)).setData(key)
+        actions.menuAction().setEnabled(not actions.isEmpty())
+
     def open_menu(self, pos=None):
         if self.curtain.held():
             return  # отсюда можно закрыть виджет вместе со шторкой
+        self.disarm()
         menu = QMenu(self)
-        buttons = self.bar()
-        if buttons:
-            actions = menu.addMenu(tr("Действия"))
-            for key, _, tip in buttons:
-                actions.addAction(tr(tip)).setData(key)
-            menu.addSeparator()
+        actions = menu.addMenu(tr("Действия"))
+        self.refresh_actions(actions)
+        menu.addSeparator()
         menu.addAction(tr("Закрепить на месте"), self.pin)
         menu.addAction(tr("Сделать это место постоянным"),
                        self.make_home).setEnabled(bool(self.away))
@@ -1914,6 +1921,7 @@ class Widget(QWidget):
         buttons = StayMenu(tr("Кнопки внизу"), menu)
         menu.addMenu(buttons).setEnabled(self.shows("buttons"))
         toggles["buttons"].toggled.connect(buttons.menuAction().setEnabled)
+        toggles["buttons"].toggled.connect(lambda: self.refresh_actions(actions))
         # сначала обычные, под чертой - которые включают сами
         for key, _, tip in sorted(BUTTONS, key=lambda b: b[0] not in USUAL):
             if key == next(k for k in ICONS if k not in USUAL):
@@ -1922,6 +1930,7 @@ class Widget(QWidget):
             a.setCheckable(True)
             a.setChecked(self.shows(key))
             a.toggled.connect(lambda on, a=a, key=key: self.toggle(a, key, on))
+            a.toggled.connect(lambda: self.refresh_actions(actions))
 
         faces = StayMenu(tr("Стиль часов"), menu)
         menu.addMenu(faces).setEnabled(self.shows("clock"))
@@ -1989,9 +1998,12 @@ class Widget(QWidget):
         selected = menu.exec(pos)
         key = selected.data() if selected else None
         menu.deleteLater()
-        if key not in ICONS or self.curtain.held():
+        if key is not None:
+            self.menu_action(key)
+
+    def menu_action(self, key):
+        if self.curtain.held() or not any(k == key for k, _, _ in self.bar()):
             return
-        self.disarm()
         if key not in CONFIRM:
             self.click(key)
             return
