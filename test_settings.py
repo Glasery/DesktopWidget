@@ -169,6 +169,12 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(cfg["interval"], 2)
                 self.assertEqual(cfg["lang"], "uk")
 
+    def test_microphone_is_opt_in(self):
+        for config, expected in (({}, False), ({"mic": True}, True), ({"mic": "false"}, False)):
+            with self.subTest(config=config):
+                settings.save(self.path, config)
+                self.assertIs(settings.Store(self.path).cfg["mic"], expected)
+
     def test_intervals(self):
         for value in (1, 2, 3, 5, 10):
             settings.save(self.path, {"interval": value})

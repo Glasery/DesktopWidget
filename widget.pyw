@@ -46,7 +46,8 @@ try:
 except ImportError:
     pynvml = None
 
-HERE = Path(__file__).resolve().parent
+FROZEN = getattr(sys, "frozen", False)  # собран в exe: настройки лежат рядом с ним
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG = HERE / "config.json"
 NORMS = HERE / "norms.json"
 PID_FILE = HERE / "widget.pid"
@@ -134,6 +135,9 @@ UNITS = (("bits", "Автоматически, в битах"), ("bytes", "Ав�
 RATES = {"kbit": 125, "mbit": 125e3, "gbit": 125e6, "kb": 2**10, "mb": 2**20}  # байт в секунду
 QUIET = 125e3  # пик меньше этого не растягиваем на весь график: в покое он был бы забором
 DOWN, UP = QColor(120, 200, 120), QColor(120, 170, 225)  # приём и отдача
+# Движки громкости: (значок, выключен, подсказка включить, подсказка выключить)
+SLIDERS = {"volume": ("\ue767", "\ue74f", "Включить звук", "Выключить звук"),
+           "mic": ("\ue720", "\uec54", "Включить микрофон", "Выключить микрофон")}
 CONFIRM = {"shutdown": "Выключить?", "restart": "Перезагрузить?"}  # сначала переспросить
 IN_ROW, BUTTON_ROWS = 6, 2
 ICONS = {key: icon for key, icon, _ in BUTTONS}
@@ -830,7 +834,8 @@ class Widget(QWidget):
         self.f_text = self._font(12)
         self.f_icon = self._font(17, family="Segoe MDL2 Assets")
         self.f_small = self._font(11)
-        self.gpu, self.sampler, self.audio = Gpu(), Sampler(self.store.history(NORMS)), Volume()
+        self.gpu, self.sampler = Gpu(), Sampler(self.store.history(NORMS))
+        self.audio, self.mic = Volume(), Volume(True)
         self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
         self.past = {"cpu": graphs.History(), "memory": graphs.History(),
                      "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
@@ -914,6 +919,7 @@ class Widget(QWidget):
         b = self.back
         return {"gpu": self.gpu.read() if self.shows("gpu") else None,
                 "volume": self.audio.read() if self.shows("volume") else None,
+                "mic": self.mic.read() if self.cfg["mic"] else None,
                 "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else []}
 
     def set_block(self, block, on):
@@ -947,8 +953,10 @@ class Widget(QWidget):
         self.reshape()
 
     def set_row(self, name, on):
-        """Необязательные строки: rest - «Остальное», ip - «Локальный IP»."""
+        """Необязательные строки: rest - «Остальное», ip - «Локальный IP», mic - микрофон."""
         self.cfg[name] = on
+        if name == "mic":
+            self.data["mic"] = self.mic.read() if on else None
         self.reshape()
 
     def set_meter(self, name, value):
@@ -1000,7 +1008,8 @@ class Widget(QWidget):
         room = self.curtain.room().height() - 2 * EDGE
         key = (room, tuple(self.cfg["hidden"]), tuple(self.cfg["extra"]), self.cfg["clock"],
                tuple(self.cfg["details"]), self.cfg["thickness"], self.cfg["rest"],
-               self.cfg["ip"], self.cfg["compact"], self.cfg["top_cpu"], self.cfg["top_memory"],
+               self.cfg["ip"], self.cfg["mic"], self.cfg["compact"],
+               self.cfg["top_cpu"], self.cfg["top_memory"],
                bool(self.data["gpu"]), bool(self.gpu.other),
                self.data["volume"] is None, len(self.data["disks"]))
         if key == self.layout_key:
@@ -1474,25 +1483,35 @@ class Widget(QWidget):
         return self.rows(p, y, items) + GAP
 
     def draw_volume(self, p, y):
-        vol = self.data["volume"]
-        if vol is None:
+        shown = [x for x in SLIDERS if (self.cfg["mic"] if x == "mic" else self.data[x])]
+        if not shown:
             return y
         p.setPen(QPen(LINE, 1))
         p.drawLine(PAD, y, WIDTH - PAD, y)
-        value, muted = vol
         y += 9
-        self.put(p, y, 26, "\ue74f" if muted else "\ue767",
-                 LEVELS[2] if muted else ACCENT if self.hover == "mute" else TEXT,
-                 self.f_icon, x=PAD, w=24)
-        self.hits.append((QRectF(PAD - 4, y, 28, 26), "mute",
-                          tr("Включить звук" if muted else "Выключить звук")))
+        for name in shown:
+            self.draw_slider(p, y, name)
+            y += 26
+        return y + 9
+
+    def draw_slider(self, p, y, name):
+        icon, off, turn_on, turn_off = SLIDERS[name]
         x, w = self.slider()
+        if not self.data[name]:  # строку микрофона просили показать, а его нет
+            self.put(p, y, 26, off, DIM, self.f_icon, x=PAD, w=24)
+            self.put(p, y, 26, tr("микрофон не найден"), DIM, self.f_text, x=x, w=INNER + PAD - x)
+            return
+        value, muted = self.data[name]
+        self.put(p, y, 26, off if muted else icon,
+                 LEVELS[2] if muted else ACCENT if self.hover == "mute " + name else TEXT,
+                 self.f_icon, x=PAD, w=24)
+        self.hits.append((QRectF(PAD - 4, y, 28, 26), "mute " + name,
+                          tr(turn_on if muted else turn_off)))
         self.bar_line(p, x, y + 13, w, 100 * value, DIM if muted else LEVELS[0], CPU_LOAD, muted)
-        r = 7 if "volume" in (self.hover, self.pressed) else 6
+        r = 7 if name in (self.hover, self.pressed) else 6
         self.box(p, QRectF(x + w * value - r, y + 13 - r, 2 * r, 2 * r), TEXT, r)
         self.put(p, y, 26, f"{value * 100:.0f}%", DIM if muted else TEXT, self.f_text, RIGHT)
-        self.hits.append((QRectF(x - 8, y, w + 16, 26), "volume", ""))
-        return y + 35
+        self.hits.append((QRectF(x - 8, y, w + 16, 26), name, ""))
 
     @staticmethod
     def slider():
@@ -1569,16 +1588,16 @@ class Widget(QWidget):
         if e.button() != Qt.LeftButton:
             return
         self.pressed = self.hit(e.position())[0]
-        if self.pressed == "volume":
-            self.drag_volume(e.position().x())
+        if self.pressed in SLIDERS:
+            self.drag_volume(e.position().x(), self.pressed)
             return
         self.press_at, self.moved = e.globalPosition().toPoint(), False
         if not self.curtain.held():  # под замком виджет не сдвинуть
             self.grip = self.press_at - self.pos()
 
     def mouseMoveEvent(self, e):
-        if self.pressed == "volume":
-            self.drag_volume(e.position().x())
+        if self.pressed in SLIDERS:
+            self.drag_volume(e.position().x(), self.pressed)
         elif self.grip is None:
             self.set_hover(self.hit(e.position())[0])
         else:
@@ -1593,7 +1612,7 @@ class Widget(QWidget):
         if e.button() != Qt.LeftButton:
             return
         key, self.pressed, self.grip = self.pressed, None, None
-        if key == "volume":
+        if key in SLIDERS:
             self.update()
         elif self.moved:
             self.moved = False
@@ -1610,25 +1629,27 @@ class Widget(QWidget):
             self.curtain.toggle_lock()
 
     def wheelEvent(self, e):
-        if self.hit(e.position())[0] in ("volume", "mute") and self.data["volume"]:
-            self.set_volume(self.data["volume"][0] + e.angleDelta().y() / 120 * .02)
-        elif self.hit(e.position())[0] == "theme" and e.angleDelta().y():
+        key = self.hit(e.position())[0] or ""
+        name = key.replace("mute ", "")
+        if name in SLIDERS and self.data[name]:
+            self.set_volume(self.data[name][0] + e.angleDelta().y() / 120 * .02, name)
+        elif key == "theme" and e.angleDelta().y():
             self.next_theme(-1 if e.angleDelta().y() > 0 else 1)
 
-    def drag_volume(self, mouse_x):
+    def drag_volume(self, mouse_x, name="volume"):
         x, w = self.slider()
-        self.set_volume((mouse_x / self.k - x) / w)
+        self.set_volume((mouse_x / self.k - x) / w, name)
 
-    def set_volume(self, value):
-        if self.data["volume"] is None:  # устройство отключили прямо во время движения
+    def set_volume(self, value, name="volume"):
+        if self.data[name] is None:  # устройство отключили прямо во время движения
             return
-        value = min(1.0, max(0.0, value))
-        muted = self.data["volume"][1]
-        if muted and value > 0:
-            self.audio.mute(False)
+        source = self.mic if name == "mic" else self.audio
+        value, muted = min(1.0, max(0.0, value)), self.data[name][1]
+        if muted and value > 0 and name == "volume":  # микрофон сам не включаем: вдруг услышат
+            source.mute(False)
             muted = False
-        self.audio.set(value)
-        self.data["volume"] = value, muted
+        source.set(value)
+        self.data[name] = value, muted
         self.update()
 
     def click(self, key):
@@ -1638,9 +1659,12 @@ class Widget(QWidget):
             self.flip_month(1 if key == "next" else -1)
         elif key == "today":
             self.month = None
-        elif key == "mute":
-            self.audio.mute(not self.data["volume"][1])
-            self.data["volume"] = self.audio.read()
+        elif key.startswith("mute "):
+            name = key[5:]
+            source = self.mic if name == "mic" else self.audio
+            if self.data[name]:
+                source.mute(not self.data[name][1])
+            self.data[name] = source.read()
             self.fit()
         elif key == "curtain":
             self.toggle_curtain()
@@ -1866,12 +1890,14 @@ class Widget(QWidget):
             group.addAction(a)
 
         for name, block, title in (("rest", "cpu", "Строка «Остальное» у процессора"),
-                                   ("ip", "net", "Строка «Локальный IP»")):
+                                   ("ip", "net", "Строка «Локальный IP»"),
+                                   ("mic", None, "Громкость микрофона")):
             a = blocks.addAction(tr(title))
             a.setCheckable(True)
             a.setChecked(self.cfg[name])
-            a.setEnabled(self.shows(block))
-            toggles[block].toggled.connect(a.setEnabled)
+            if block:
+                a.setEnabled(self.shows(block))
+                toggles[block].toggled.connect(a.setEnabled)
             a.toggled.connect(lambda on, name=name: self.set_row(name, on))
 
         buttons = StayMenu(tr("Кнопки внизу"), menu)
@@ -1964,8 +1990,8 @@ def set_autostart(on):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             exe = Path(sys.executable).with_name("pythonw.exe")
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ,
-                              f'"{exe}" "{Path(__file__).resolve()}"')
+            command = f'"{sys.executable}"' if FROZEN else f'"{exe}" "{Path(__file__).resolve()}"'
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, command)
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)

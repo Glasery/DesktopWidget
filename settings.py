@@ -112,7 +112,7 @@ def normalize(data):
            "hidden": [], "extra": [], "compact": False,
            "top_cpu": 5, "top_memory": 5,
            "details": [], "unit": None, "graph": "line",
-           "meter": "solid", "thickness": 4, "rest": False, "ip": True}
+           "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False}
     if data is None:
         return cfg
     # В первых версиях язык не записывался, виджет был только русским.
