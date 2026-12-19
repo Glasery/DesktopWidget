@@ -1265,7 +1265,13 @@ class Widget(QWidget):
         h = 30 if pct is None else 40 + more
         if alert:
             self.box(p, QRectF(5, y + 5, WIDTH - 10, h + rows * ROW), TINTS[alert], 7)
-        self.put(p, y + 10, 18, title, TEXT, self.f_head)
+        p.setFont(self.f_head)
+        fm = p.fontMetrics()
+        room = max(0, INNER - fm.horizontalAdvance(value) - 8) if value else INNER
+        short = fm.elidedText(title, Qt.ElideRight, room)
+        if short != title:
+            self.hits.append((QRectF(PAD, y + 10, room, 18), None, title))
+        self.put(p, y + 10, 18, short, TEXT, self.f_head, w=room)
         self.put(p, y + 10, 18, value, value_color or TEXT, self.f_head, RIGHT)
         if pct is not None:
             # от 1% виден хотя бы кружок или одна секция
