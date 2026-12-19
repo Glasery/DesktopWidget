@@ -308,10 +308,10 @@ class Gpu:
 class Sampler:
     """Считает нагрузку между двумя опросами."""
 
-    def __init__(self):
+    def __init__(self, history):
         self.prev = {p.pid: p for p in winstat.processes()}
         self.times, self.at = winstat.cpu_times(), time.monotonic()
-        self.freq, self.norms = winstat.CpuFreq(), Norms(NORMS)
+        self.freq, self.norms = winstat.CpuFreq(), Norms(history)
 
     def read(self):
         procs, at = winstat.processes(), time.monotonic()
@@ -822,14 +822,15 @@ class Widget(QWidget):
         elif self.store.backup:
             self.warn_settings(tr("Настройки сброшены"),
                                tr("Копия повреждённого файла сохранена здесь:\n{}").format(self.store.backup))
-        self.settle()
+        if self.store.settle(os.environ.get("COMPUTERNAME", "").strip()):
+            self.save()
         self.away = None  # куда виджет временно отодвинули; после перезапуска он снова дома
         self.f_arrow = self._font(11, family="Segoe MDL2 Assets")
         self.f_head = self._font(13, QFont.DemiBold)
         self.f_text = self._font(12)
         self.f_icon = self._font(17, family="Segoe MDL2 Assets")
         self.f_small = self._font(11)
-        self.gpu, self.sampler, self.audio = Gpu(), Sampler(), Volume()
+        self.gpu, self.sampler, self.audio = Gpu(), Sampler(self.store.history(NORMS)), Volume()
         self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
         self.past = {"cpu": graphs.History(), "memory": graphs.History(),
                      "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
@@ -857,20 +858,6 @@ class Widget(QWidget):
         self.timer.start(self.cfg["interval"] * 1000)
         self.front_proc = WINEVENTPROC(self.on_front)  # ссылку держим, пока жив виджет
         self.hook = user32.SetWinEventHook(3, 3, None, self.front_proc, 0, 0, 0)
-
-    def settle(self):
-        """Папку перенесли на другой компьютер: место, размеры, путь и нормы там свои."""
-        pc = os.environ.get("COMPUTERNAME", "")
-        if self.cfg["pc"] == pc:
-            return
-        if self.cfg["pc"]:
-            self.cfg.update(pos=None, curtain=None, steam=None)
-            try:
-                NORMS.unlink(missing_ok=True)
-            except OSError:
-                pass
-        self.cfg["pc"] = pc
-        self.save()
 
     _font = staticmethod(clocks.font)
 

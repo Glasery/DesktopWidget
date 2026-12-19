@@ -1,4 +1,5 @@
 """Загрузка и сохранение настроек виджета без зависимости от Qt."""
+import hashlib
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -33,6 +34,28 @@ class Store:
         except OSError as e:
             self.error = str(e)
 
+    def settle(self, pc):
+        """Сбрасываем настройки места только при известной смене компьютера."""
+        previous = self.cfg["pc"]
+        if not pc or (previous and previous.casefold() == pc.casefold()):
+            return False
+        if previous:
+            self.cfg.update(pos=None, curtain=None, steam=None)
+            # Исходный norms.json навсегда остаётся у первого компьютера.
+            self.cfg.setdefault("norms_pc", previous)
+        self.cfg["pc"] = pc
+        return True
+
+    def history(self, path):
+        """Отдельный файл после переноса, даже если config.json нельзя обновить."""
+        pc = self.cfg["pc"]
+        owner = self.cfg.get("norms_pc")
+        if not pc or (not self.error and (not owner or owner.casefold() == pc.casefold())):
+            return path
+        # Не используем имя из настроек в пути как есть.
+        key = hashlib.sha256(pc.casefold().encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        return path.with_name(f"{path.stem}.{key}{path.suffix}")
+
     def save(self):
         # Если прочитать или скопировать оригинал не удалось, не затираем его.
         if self.error is None:
@@ -60,6 +83,8 @@ def normalize(data):
     if isinstance(width, list) and width:  # [слева, (сверху,) справа(, снизу)]
         data["curtain"] = width[len(width) // 2]
 
+    if not isinstance(data.get("norms_pc"), str) or not data["norms_pc"]:
+        data.pop("norms_pc", None)
     for key, value in data.items():
         if key == "pos":
             if not (isinstance(value, list) and len(value) == 2 and

@@ -42,6 +42,39 @@ class SettingsTests(unittest.TestCase):
         store.save()
         self.assertEqual(settings.Store(self.path).cfg["steam"], "\ud800")
 
+    def test_unknown_or_same_machine(self):
+        settings.save(self.path, {"pc": "Office", "pos": [30, 60], "steam": "test.exe"})
+        store = settings.Store(self.path)
+        before = store.cfg.copy()
+        for name in (None, "", "OFFICE", "office"):
+            self.assertFalse(store.settle(name))
+            self.assertEqual(store.cfg, before)
+
+    def test_move_and_return(self):
+        history = self.path.with_name("norms.json")
+        history.write_bytes(b"original")
+        settings.save(self.path, {"pc": "Office", "pos": [30, 60], "steam": "test.exe"})
+        store = settings.Store(self.path)
+        self.assertTrue(store.settle("Home"))
+        self.assertIsNone(store.cfg["pos"])
+        self.assertIsNone(store.cfg["steam"])
+        other = store.history(history)
+        self.assertFalse(other.exists())
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                store.save()
+        self.assertEqual(settings.Store(self.path).cfg["pc"], "Office")
+        self.assertEqual(history.read_bytes(), b"original")
+
+        store = settings.Store(self.path)
+        store.settle("HOME")
+        store.save()
+        self.assertEqual(settings.Store(self.path).history(history), other)
+        store.settle("office")
+        store.save()
+        self.assertEqual(settings.Store(self.path).history(history), history)
+        self.assertEqual(history.read_bytes(), b"original")
+
     def test_bad_file(self):
         defaults = settings.Store(self.path).cfg
         copies = {}

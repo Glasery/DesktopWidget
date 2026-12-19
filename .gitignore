@@ -5,5 +5,7 @@ config.json
 config.json.*.bak
 norms.json
 norms.tmp
+norms.*.json
+norms.*.tmp
 widget.pid
 *.lnk
