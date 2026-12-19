@@ -161,6 +161,7 @@ user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 user32.GetWindow.argtypes = [W.HWND, W.UINT]
 user32.GetWindow.restype = W.HWND
 user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [W.HWND]
+user32.ShowWindow.argtypes = user32.GetWindowLongW.argtypes = [W.HWND, C.c_int]
 WINEVENTPROC = C.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
 user32.SetWinEventHook.argtypes = [W.UINT, W.UINT, W.HMODULE, WINEVENTPROC, W.DWORD, W.DWORD,
                                    W.UINT]
@@ -444,12 +445,17 @@ def above(high, low):
 
 
 def desktop():
-    """Верхнее из окон рабочего стола. По Win+D проводник поднимает их над программами."""
-    found, w = user32.FindWindowW("Progman", None), None
+    """По Win+D проводник поднимает окно со значками. Не всякое WorkerW принадлежит столу."""
+    shell = user32.FindWindowW("Progman", None)
+    if shell and not user32.IsWindowVisible(shell):
+        shell = None
+    if shell and user32.FindWindowExW(shell, None, "SHELLDLL_DefView", None):
+        return shell
+    w = None
     while w := user32.FindWindowExW(None, w, "WorkerW", None):
-        if user32.IsWindowVisible(w) and above(w, found):
-            found = w
-    return found
+        if user32.IsWindowVisible(w) and user32.FindWindowExW(w, None, "SHELLDLL_DefView", None):
+            return w
+    return shell
 
 
 def top_of_desktop(floor):
@@ -532,8 +538,11 @@ class Strip(QWidget):
             self.setGeometry(rect)
         if not self.isVisible():
             self.show()
-        if above(tray, int(self.winId())):  # по панели щёлкнули, и она поднялась
-            user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x13)
+        hwnd = int(self.winId())
+        if self.isMinimized():
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        if above(tray, hwnd):  # по панели щёлкнули, и она поднялась
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -677,6 +686,11 @@ class Curtain(QWidget):
     def showEvent(self, _):
         self.dress()
         self.cover()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self.widget.stack)
 
     def hideEvent(self, _):
         self.guard.stop()
@@ -1207,6 +1221,11 @@ class Widget(QWidget):
         stay_in_peek(int(self.winId()))
         QTimer.singleShot(0, self.stack)
 
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self.stack)
+
     def layers(self):
         """Окна виджета снизу вверх."""
         return ([self.curtain] if self.curtain.isVisible() else []) + [self]
@@ -1223,6 +1242,9 @@ class Widget(QWidget):
                 user32.ShowWindow(W.HWND(hwnd), 4)
             after = user32.GetWindow(floor, 3)
             if after != hwnd:
+                # Не наследовать «поверх всех окон» от соседа над рабочим столом.
+                if after and user32.GetWindowLongW(after, -20) & 8:  # WS_EX_TOPMOST
+                    after = None  # HWND_TOP среди обычных окон
                 # 0x400: в обход Qt, которая любое перемещение превращает в «на самый низ»
                 user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x413)
                 # В Windows 11 прямо над поднятый стол окно может не лечь, тогда - выше всех обычных
