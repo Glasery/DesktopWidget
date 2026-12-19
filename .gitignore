@@ -2,6 +2,7 @@
 __pycache__/
 build/
 dist/
+.dw-update-*/
 # своё на каждом компьютере
 config.json
 norms.json

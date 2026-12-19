@@ -5,10 +5,11 @@
 import re
 import shutil
 from pathlib import Path
+from runpy import run_path
 
 from PyInstaller.utils.win32 import versioninfo as v
 
-VERSION = 1, 0, 0, 0
+VERSION = (*run_path(str(Path(SPECPATH, "release_feed.py")))["VERSION"], 0)
 NAME = "DesktopWidget"
 text = ".".join(map(str, VERSION[:3]))
 info = v.VSVersionInfo(v.FixedFileInfo(VERSION, VERSION), [

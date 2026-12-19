@@ -1979,6 +1979,8 @@ class Widget(QWidget):
         a = steam.addAction(tr("Находить автоматически"), lambda: self.set_steam(None))
         a.setCheckable(True)
         a.setChecked(not self.cfg["steam"])
+        if getattr(self, "updates", None):
+            self.updates.menu(menu)
         tongue = menu.addMenu(tr("Язык / Language"))
         group = QActionGroup(tongue)
         for code, title in lang.NAMES:
@@ -2043,6 +2045,11 @@ if __name__ == "__main__":
     w = Widget()
     app.aboutToQuit.connect(w.sampler.norms.save)
     w.show()
+    if FROZEN and Path(sys.executable).name == "DesktopWidget.exe":
+        from updates import Updates, signal_ready
+
+        w.updates = Updates(w)
+        QTimer.singleShot(0, lambda: signal_ready(Path(sys.executable).resolve()))
     code = app.exec()
     if PID_FILE.exists() and PID_FILE.read_text().split()[0] == str(os.getpid()):
         PID_FILE.unlink()
