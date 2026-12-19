@@ -22,7 +22,7 @@ import lang
 from lang import num, tr
 
 try:
-    from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+    from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, Slot
     from PySide6.QtGui import (QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter,
                                QPainterPath, QPen, QPixmap, QPolygonF, QRegion)
     from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox, QToolTip,
@@ -375,10 +375,21 @@ class Sampler:
 class Background(threading.Thread):
     """Пинг и диски могут ждать ответа, поэтому они в стороне от окна."""
 
-    def __init__(self):
+    @property
+    def disks(self):
+        return self._disks
+
+    @disks.setter
+    def disks(self, rows):
+        old, self._disks = self._disks, rows
+        if self.disks_changed and {r[0] for r in old} != {r[0] for r in rows}:
+            self.disks_changed()
+
+    def __init__(self, disks_changed=None):
         super().__init__(daemon=True)
         self.ping = self.ip = None
-        self.ready, self.disks = False, winstat.disks()
+        self.ready, self._disks = False, []
+        self.disks_changed = disks_changed
         self.hidden, self.wake = (), threading.Event()  # скрытое не опрашиваем
 
     def run(self):
@@ -853,6 +864,8 @@ class StayMenu(QMenu):
 
 
 class Widget(QWidget):
+    disks_changed = Signal()
+
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -899,7 +912,8 @@ class Widget(QWidget):
         self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
         self.past = {"cpu": graphs.History(), "memory": graphs.History(),
                      "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
-        self.back = Background()
+        self.disks_changed.connect(self.refresh_disks, Qt.QueuedConnection)
+        self.back = Background(self.disks_changed.emit)
         self.back.hidden = tuple(self.cfg["hidden"])
         self.cfg["curtain_solid"] = False  # первый раз шторка всегда открывается матовой
         self.curtain = Curtain(self)  # при запуске всегда убрана
@@ -1001,6 +1015,8 @@ class Widget(QWidget):
         if on and block in ICONS and not self.shows(block) \
                 and sum(self.shows(k) for k in ICONS) >= IN_ROW * BUTTON_ROWS:
             return False
+        if block == "disks" and not on:
+            self.back.disks = []
         if not on and block in ("buttons", self.armed):
             self.disarm()  # вопрос о перезагрузке исчезает вместе с кнопкой
         seen = {k: on if k == block else self.shows(k) for k, *_ in BLOCKS + BUTTONS}
@@ -1049,6 +1065,16 @@ class Widget(QWidget):
         if self.curtain.isVisible():
             self.curtain.place()
         self.update()
+
+    @Slot()
+    def refresh_disks(self):
+        """Показываем первые данные, даже если следующий общий замер через 10 секунд."""
+        if self.shows("disks"):
+            self.data["disks"] = self.back.disks
+            self.fit()
+            if self.curtain.isVisible() and not self.curtain.pull:
+                self.curtain.place()
+            self.update()
 
     def tick(self):
         self.stack()
