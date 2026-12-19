@@ -2,7 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 INTERVALS = 1, 2, 3, 5, 10
 
@@ -10,6 +10,7 @@ INTERVALS = 1, 2, 3, 5, 10
 class Store:
     def __init__(self, path):
         self.path, self.backup, self.error = path, None, None
+        self.pc = self.session = None
         self.cfg = normalize(None)
         try:
             raw = path.read_bytes()
@@ -36,25 +37,38 @@ class Store:
 
     def settle(self, pc):
         """Сбрасываем настройки места только при известной смене компьютера."""
+        self.pc = (pc or "").strip()
         previous = self.cfg["pc"]
-        if not pc or (previous and previous.casefold() == pc.casefold()):
+        if not self.pc or (previous and previous.casefold() == self.pc.casefold()):
             return False
         if previous:
             self.cfg.update(pos=None, curtain=None, steam=None)
-            # Исходный norms.json навсегда остаётся у первого компьютера.
-            self.cfg.setdefault("norms_pc", previous)
-        self.cfg["pc"] = pc
+        self.cfg["pc"] = self.pc
         return True
 
     def history(self, path):
-        """Отдельный файл после переноса, даже если config.json нельзя обновить."""
-        pc = self.cfg["pc"]
-        owner = self.cfg.get("norms_pc")
-        if not pc or (not self.error and (not owner or owner.casefold() == pc.casefold())):
-            return path
-        # Не используем имя из настроек в пути как есть.
-        key = hashlib.sha256(pc.casefold().encode("utf-8", "surrogatepass")).hexdigest()[:16]
-        return path.with_name(f"{path.stem}.{key}{path.suffix}")
+        """Выбор файла зависит от текущего ПК, а не от сбрасываемых настроек."""
+        if not self.pc:
+            return self.session_history(path)
+        current = history_path(path, self.pc)
+        owner = self.cfg["norms_pc"]
+        if self.error is not None:
+            # При временной ошибке чтения настроек владелец старого файла
+            # может стать известен при повторном запуске.
+            return current if current.is_file() else self.session_history(path)
+        if owner:
+            target = history_path(path, owner)
+            try:
+                migrate_history(path, target)
+            except OSError:
+                if target == current:
+                    return self.session_history(path)
+        return current
+
+    def session_history(self, path):
+        if self.session is None:
+            self.session = TemporaryDirectory()
+        return Path(self.session.name) / path.name
 
     def save(self):
         # Если прочитать или скопировать оригинал не удалось, не затираем его.
@@ -62,10 +76,38 @@ class Store:
             save(self.path, self.cfg)
 
 
+def history_path(path, pc):
+    key = hashlib.sha256(pc.casefold().encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return path.with_name(f"{path.stem}.{key}{path.suffix}")
+
+
+def migrate_history(path, target):
+    """Копируем старые нормы один раз. Оригинал и уже существующую историю не трогаем."""
+    try:
+        target.stat()
+        return
+    except FileNotFoundError:
+        pass
+    try:
+        raw = path.read_bytes()
+        if not isinstance(json.loads(raw.decode("utf-8-sig")), dict):
+            return
+    except (FileNotFoundError, ValueError, RecursionError):
+        return
+    out = NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(out.name)
+    try:
+        with out:
+            out.write(raw)
+        tmp.rename(target)  # в Windows не заменяет существующий файл
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def normalize(data):
     cfg = {"pos": None, "interval": 2,
            "curtain": None, "curtain_solid": False,
-           "theme": None, "steam": None, "pc": None,
+           "theme": None, "steam": None, "pc": None, "norms_pc": None,
            "lang": None, "clock": None,
            "hidden": [], "extra": [], "compact": False,
            "top_cpu": 5, "top_memory": 5,
@@ -83,8 +125,9 @@ def normalize(data):
     if isinstance(width, list) and width:  # [слева, (сверху,) справа(, снизу)]
         data["curtain"] = width[len(width) // 2]
 
-    if not isinstance(data.get("norms_pc"), str) or not data["norms_pc"]:
-        data.pop("norms_pc", None)
+    # До раздельной истории norms.json принадлежал ПК, указанному в настройках.
+    # Явное null оставляем: при сбросе настроек владелец неизвестен.
+    data.setdefault("norms_pc", data.get("pc"))
     for key, value in data.items():
         if key == "pos":
             if not (isinstance(value, list) and len(value) == 2 and

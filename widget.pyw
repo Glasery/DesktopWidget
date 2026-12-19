@@ -1998,7 +1998,10 @@ if __name__ == "__main__":
         pass
     heal_autostart()
     w = Widget()
-    app.aboutToQuit.connect(w.sampler.norms.save)
+    if w.store.session is not None:
+        app.aboutToQuit.connect(w.store.session.cleanup)
+    else:
+        app.aboutToQuit.connect(w.sampler.norms.save)
     w.show()
     code = app.exec()
     if PID_FILE.exists() and PID_FILE.read_text().split()[0] == str(os.getpid()):

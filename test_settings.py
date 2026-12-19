@@ -52,7 +52,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_move_and_return(self):
         history = self.path.with_name("norms.json")
-        history.write_bytes(b"original")
+        history.write_bytes(b'{"original": [1,2,3,4]}')
         settings.save(self.path, {"pc": "Office", "pos": [30, 60], "steam": "test.exe"})
         store = settings.Store(self.path)
         self.assertTrue(store.settle("Home"))
@@ -64,16 +64,89 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 store.save()
         self.assertEqual(settings.Store(self.path).cfg["pc"], "Office")
-        self.assertEqual(history.read_bytes(), b"original")
+        self.assertEqual(history.read_bytes(), b'{"original": [1,2,3,4]}')
 
         store = settings.Store(self.path)
         store.settle("HOME")
         store.save()
-        self.assertEqual(settings.Store(self.path).history(history), other)
+        self.assertEqual(store.history(history), other)
         store.settle("office")
         store.save()
-        self.assertEqual(settings.Store(self.path).history(history), history)
-        self.assertEqual(history.read_bytes(), b"original")
+        self.assertNotEqual(store.history(history), history)
+        self.assertEqual(store.history(history).read_bytes(), history.read_bytes())
+        self.assertEqual(history.read_bytes(), b'{"original": [1,2,3,4]}')
+
+    def test_reset_after_move(self):
+        history = self.path.with_name("norms.json")
+
+        def visit(pc):
+            store = settings.Store(self.path)
+            if store.settle(pc):
+                store.save()
+            return store.history(history)
+
+        first = visit("A")
+        first.write_bytes(b'{"A": []}')
+        second = visit("B")
+        self.assertFalse(second.exists())
+        second.write_bytes(b'{"B": []}')
+        self.path.rename(self.path.with_suffix(".backup"))
+        self.assertEqual(visit("B").read_bytes(), b'{"B": []}')
+        self.path.write_bytes(b"bad")
+        self.assertEqual(visit("b").read_bytes(), b'{"B": []}')
+        self.assertEqual(visit("A").read_bytes(), b'{"A": []}')
+
+    def test_migrate_previous_owner_only_once(self):
+        history = self.path.with_name("norms.json")
+        history.write_bytes(b'{"A": []}')
+        settings.save(self.path, {"pc": "B", "norms_pc": "A"})
+        store = settings.Store(self.path)
+        store.settle("B")
+        self.assertFalse(store.history(history).exists())
+        store.settle("A")
+        target = store.history(history)
+        self.assertEqual(target.read_bytes(), history.read_bytes())
+        target.write_bytes(b"{}")
+        self.assertEqual(store.history(history).read_bytes(), b"{}")
+
+    def test_unknown_owner_after_reset(self):
+        history = self.path.with_name("norms.json")
+        history.write_bytes(b'{"old": []}')
+        for _ in range(2):
+            store = settings.Store(self.path)
+            store.settle("B")
+            store.save()
+            self.assertFalse(store.history(history).exists())
+        self.assertEqual(history.read_bytes(), b'{"old": []}')
+
+    def test_failed_migration_or_unknown_pc(self):
+        history = self.path.with_name("norms.json")
+        history.write_bytes(b'{"old": []}')
+        settings.save(self.path, {"pc": "A"})
+        for pc in ("", "A"):
+            store = settings.Store(self.path)
+            store.settle(pc)
+            with patch.object(Path, "rename", side_effect=PermissionError):
+                temporary = store.history(history)
+            self.addCleanup(store.session.cleanup)
+            self.assertNotEqual(temporary.parent, history.parent)
+            temporary.write_bytes(b"{}")
+            self.assertEqual(history.read_bytes(), b'{"old": []}')
+        self.assertEqual(store.history(history).read_bytes(), history.read_bytes())
+
+    def test_unreadable_config_does_not_block_retry(self):
+        history = self.path.with_name("norms.json")
+        history.write_bytes(b'{"A": []}')
+        settings.save(self.path, {"pc": "A"})
+        with patch.object(Path, "read_bytes", side_effect=PermissionError):
+            store = settings.Store(self.path)
+        store.settle("A")
+        temporary = store.history(history)
+        self.addCleanup(store.session.cleanup)
+        temporary.write_bytes(b"{}")
+        store = settings.Store(self.path)
+        store.settle("A")
+        self.assertEqual(store.history(history).read_bytes(), history.read_bytes())
 
     def test_bad_file(self):
         defaults = settings.Store(self.path).cfg
