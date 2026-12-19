@@ -35,6 +35,5 @@ i1, t1 = winstat.cpu_times()
 print(f"Замер {dt:.0f} с. Весь процессор занят на {100 * (1 - (i1 - i0) / (t1 - t0)):.1f}%")
 for pid, p in sorted(b.items(), key=lambda x: label(x[1]) or ""):
     if label(p):
-        old = a.get(pid)
-        cpu = (p.cpu - (old.cpu if old else 0)) / 1e7 / dt / winstat.CPU_COUNT * 100
+        cpu = winstat.cpu_delta(p, a.get(pid)) / 1e7 / dt / winstat.CPU_COUNT * 100
         print(f"{label(p):26} pid {pid:<6} ЦП {cpu:6.3f}%   память {p.private / 2**20:6.1f} МБ")
