@@ -247,6 +247,8 @@ class Cores:
         if self.prev and now - self.at < .25:
             return self.last
         times, old = self._times(), self.prev
+        if times:  # при ошибке опроса сохраняем последнюю известную сетку
+            self.count = len(times)
         self.prev, self.at = times, now
         self.last = None if not old or len(old) != len(times) else [
             min(100.0, max(0.0, 100 * (1 - (i - i0) / max(t - t0, 1))))

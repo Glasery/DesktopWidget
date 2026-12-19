@@ -890,14 +890,23 @@ class Widget(QWidget):
         self.past["cpu"].add(at, (data["cpu"],))
         self.past["memory"].add(at, (100 * used / size,))
         # сеть и ядра опрашиваем, только пока их показывают
-        for name, source, on in (("net", self.traffic, self.has("speed") or self.has("net_line")),
-                                 ("cores", self.cores, self.has("cores"))):
-            data["now_" + name] = values = source.read() if on else source.forget()
+        for name, read, forget, on in (
+                ("net", self.traffic.read, self.traffic.forget, self.has("speed") or self.has("net_line")),
+                ("cores", self.read_cores, self.cores.forget, self.has("cores"))):
+            data["now_" + name] = values = read() if on else forget()
             if values:
                 self.past[name].add(at, values)
             elif not on:
                 self.past[name].clear()
         return data
+
+    def read_cores(self):
+        count = self.cores.count
+        values = self.cores.read()
+        if self.cores.count != count:
+            # В старых точках истории другой набор ядер.
+            self.past["cores"].clear()
+        return values
 
     def has(self, detail):
         """Включён ли график или скорость: сам и блок, в котором он живёт."""
@@ -910,7 +919,7 @@ class Widget(QWidget):
         if on and detail in ("speed", "net_line"):
             self.traffic.read()  # точка отсчёта: скорость будет уже при следующем обновлении
         if on and detail == "cores":
-            self.cores.read()
+            self.data["now_cores"] = self.read_cores()
         self.reshape()
 
     def set_graph(self, style):
@@ -1024,7 +1033,7 @@ class Widget(QWidget):
         key = (room, tuple(self.cfg["hidden"]), tuple(self.cfg["extra"]), self.cfg["clock"],
                tuple(self.cfg["details"]), self.cfg["thickness"], self.cfg["rest"],
                self.cfg["ip"], self.cfg["compact"], self.cfg["top_cpu"], self.cfg["top_memory"],
-               bool(self.data["gpu"]), bool(self.gpu.other),
+               bool(self.data["gpu"]), bool(self.gpu.other), self.cores.count,
                self.data["volume"] is None, len(self.data["disks"]))
         if key == self.layout_key:
             return
