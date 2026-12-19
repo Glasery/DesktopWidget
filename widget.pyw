@@ -76,7 +76,7 @@ LINE = QColor(255, 255, 255, 28)
 TEXT, DIM = QColor(232, 234, 237), QColor(150, 156, 165)
 FAINT = QColor(255, 255, 255, 75)
 LEVELS = QColor(120, 200, 120), QColor(240, 180, 70), QColor(240, 95, 85)
-SECTION, SECTION_GAP = 10, 2  # полоски секциями, как индикатор уровня у магнитофона
+SECTION, SECTION_GAP = 10, 2  # полоски секциями
 TINTS = None, QColor(240, 180, 70, 45), QColor(240, 95, 85, 70)
 LEFT, CENTER, RIGHT = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
 
@@ -1861,8 +1861,7 @@ class Widget(QWidget):
             a.triggered.connect(lambda _=False, name=name: self.set_theme(name))
             colors.addAction(a)
 
-        check(tr("Полоски секциями, как на магнитофоне"), self.cfg["sections"],
-              self.set_sections)
+        check(tr("Полоски секциями"), self.cfg["sections"], self.set_sections)
 
         speed = menu.addMenu(tr("Обновлять каждые"))
         group = QActionGroup(speed)
