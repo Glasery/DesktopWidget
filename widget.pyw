@@ -415,6 +415,8 @@ def above(high, low):
 def desktop():
     """По Win+D проводник поднимает окно со значками. Не всякое WorkerW принадлежит столу."""
     shell = user32.FindWindowW("Progman", None)
+    if shell and not user32.IsWindowVisible(shell):
+        shell = None
     if shell and user32.FindWindowExW(shell, None, "SHELLDLL_DefView", None):
         return shell
     w = None
@@ -486,8 +488,11 @@ class Strip(QWidget):
             self.setGeometry(rect)
         if not self.isVisible():
             self.show()
-        if above(tray, int(self.winId())):  # по панели щёлкнули, и она поднялась
-            user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x13)
+        hwnd = int(self.winId())
+        if self.isMinimized():
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        if above(tray, hwnd):  # по панели щёлкнули, и она поднялась
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -1125,15 +1130,14 @@ class Widget(QWidget):
         окон нельзя: это связывает ввод двух программ, и зависание одной вешает другую."""
         if not self.isVisible():
             return
-        floor = desktop()
-        if not floor:
-            return
         ours = [int(x.winId()) for x in self.layers()]
         # У свёрнутого окна порядок может оставаться правильным. Не перехватываем фокус.
         for hwnd in ours:
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-        if self.stacked(floor, ours):
+        # Пока перезапускается Проводник, окна уже нужны, а порядок пока не определить.
+        floor = desktop()
+        if not floor or self.stacked(floor, ours):
             return
         for hwnd in ours:
             after = user32.GetWindow(floor, 3)

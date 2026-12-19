@@ -44,6 +44,38 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.api.ShowWindow.call_args_list, [call(20, 4), call(30, 4)])
         self.api.SetWindowPos.assert_not_called()
 
+    def test_hidden_shell_does_not_mask_visible_worker(self):
+        def find(parent, after, name, title):
+            if name == "SHELLDLL_DefView":
+                return 99
+            return 12 if not after else None
+
+        self.api.IsWindowVisible.side_effect = lambda hwnd: hwnd == 12
+        self.api.FindWindowExW.side_effect = find
+        self.assertEqual(self.module["desktop"](), 12)
+        self.api.IsWindowVisible.side_effect = lambda hwnd: False
+        self.assertIsNone(self.module["desktop"]())
+
+    def test_restore_during_shell_restart(self):
+        self.api.FindWindowW.return_value = self.api.FindWindowExW.return_value = None
+        self.api.IsIconic.return_value = True
+        Widget.stack(self.widget)
+        self.assertEqual(self.api.ShowWindow.call_args_list, [call(20, 4), call(30, 4)])
+        self.api.SetWindowPos.assert_not_called()
+
+    def test_restore_strip_only_when_covering_taskbar(self):
+        strip = Mock()
+        strip.winId.return_value = 40
+        strip.isVisible.return_value = strip.isMinimized.return_value = True
+        strip.sunk.side_effect = [True, False]
+        with patch.dict(self.module, above=lambda high, low: False):
+            cover = self.module["Strip"].cover
+            cover(strip, None, 300)
+            strip.hide.assert_called_once()
+            self.api.ShowWindow.assert_not_called()
+            cover(strip, None, 300)
+            self.api.ShowWindow.assert_called_once_with(40, 4)
+
     def test_hidden_curtain_stays_hidden(self):
         self.widget.curtain.isVisible.return_value = False
         self.api.GetWindow.return_value = 30
