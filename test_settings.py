@@ -13,29 +13,64 @@ class SettingsTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "config.json"
 
+    def test_missing_file(self):
+        store = settings.Store(self.path)
+        self.assertIsNone(store.error)
+        self.assertIsNone(store.backup)
+        store.save()
+        self.assertTrue(self.path.exists())
+
+    def test_unreadable_file(self):
+        self.path.write_bytes(b'{"interval": 10}')
+        with patch.object(Path, "read_bytes", side_effect=PermissionError("busy")):
+            store = settings.Store(self.path)
+        self.assertEqual(store.error, "busy")
+        store.save()
+        self.assertEqual(self.path.read_bytes(), b'{"interval": 10}')
+
+    def test_backup_failure(self):
+        self.path.write_bytes(b"bad")
+        with patch.object(settings, "NamedTemporaryFile", side_effect=PermissionError("busy")):
+            store = settings.Store(self.path)
+        self.assertEqual(store.error, "busy")
+        store.save()
+        self.assertEqual(self.path.read_bytes(), b"bad")
+
+    def test_surrogate(self):
+        self.path.write_bytes(br'{"steam":"\ud800"}')
+        store = settings.Store(self.path)
+        store.save()
+        self.assertEqual(settings.Store(self.path).cfg["steam"], "\ud800")
+
     def test_bad_file(self):
-        defaults = settings.load(self.path)
-        for text in ("{", "[]", "null", "42"):
-            with self.subTest(text=text):
-                self.path.write_text(text, "utf-8")
-                self.assertEqual(settings.load(self.path), defaults)
+        defaults = settings.Store(self.path).cfg
+        copies = {}
+        for raw in (b"{", b"[]", b"null", b"42", b"\xff"):
+            with self.subTest(raw=raw):
+                self.path.write_bytes(raw)
+                store = settings.Store(self.path)
+                self.assertEqual(store.cfg, defaults)
+                store.save()
+                copies[raw] = Path(store.backup)
+        for raw, backup in copies.items():
+            self.assertEqual(backup.read_bytes(), raw)
 
     def test_invalid_interval_preserves_other_settings(self):
         for value in (None, 0, -1, 4, True, 1.0, "2", []):
             with self.subTest(value=value):
                 settings.save(self.path, {"interval": value, "lang": "uk"})
-                cfg = settings.load(self.path)
+                cfg = settings.Store(self.path).cfg
                 self.assertEqual(cfg["interval"], 2)
                 self.assertEqual(cfg["lang"], "uk")
 
     def test_intervals(self):
         for value in (1, 2, 3, 5, 10):
             settings.save(self.path, {"interval": value})
-            self.assertEqual(settings.load(self.path)["interval"], value)
+            self.assertEqual(settings.Store(self.path).cfg["interval"], value)
 
     def test_old_settings(self):
         settings.save(self.path, {"sections": True, "curtain": [10, 20, 800, 900]})
-        cfg = settings.load(self.path)
+        cfg = settings.Store(self.path).cfg
         self.assertEqual(cfg["lang"], "ru")
         self.assertEqual(cfg["curtain"], 800)
         self.assertEqual((cfg["meter"], cfg["thickness"]), ("medium", 7))
@@ -43,7 +78,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_invalid_fields(self):
         settings.save(self.path, {"pos": [1], "hidden": None, "unit": {}, "top_cpu": -1})
-        cfg = settings.load(self.path)
+        cfg = settings.Store(self.path).cfg
         self.assertIsNone(cfg["pos"])
         self.assertEqual(cfg["hidden"], [])
         self.assertIsNone(cfg["unit"])

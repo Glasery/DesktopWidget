@@ -804,7 +804,8 @@ class Widget(QWidget):
         self.setMouseTracking(True)
         self.setWindowTitle("DesktopWidget")
         self.save_warned = False
-        self.cfg = settings.load(CONFIG)
+        self.store = settings.Store(CONFIG)
+        self.cfg = self.store.cfg
         if self.cfg["meter"] not in SECTIONS:
             self.cfg["meter"] = "solid"
         if self.cfg["thickness"] not in dict(THICKNESS):
@@ -815,6 +816,12 @@ class Widget(QWidget):
             self.cfg["graph"] = "line"
         if self.cfg["unit"] not in dict(UNITS):
             self.cfg["unit"] = "bits"
+        if self.store.error is not None:
+            self.warn_settings(tr("Не удалось прочитать или скопировать настройки"),
+                               tr("Изменения действуют до закрытия виджета.\n\n{}").format(self.store.error))
+        elif self.store.backup:
+            self.warn_settings(tr("Настройки сброшены"),
+                               tr("Копия повреждённого файла сохранена здесь:\n{}").format(self.store.backup))
         self.settle()
         self.away = None  # куда виджет временно отодвинули; после перезапуска он снова дома
         self.f_arrow = self._font(11, family="Segoe MDL2 Assets")
@@ -1150,15 +1157,17 @@ class Widget(QWidget):
     def resizeEvent(self, _):
         self.dress()
 
+    def warn_settings(self, title, message):
+        if not self.save_warned:
+            self.save_warned = True
+            QTimer.singleShot(0, lambda: self.ask(title, message).exec())
+
     def save(self):
         try:
-            settings.save(CONFIG, self.cfg)
+            self.store.save()
         except OSError as e:
-            if not self.save_warned:
-                self.save_warned = True
-                QTimer.singleShot(0, lambda reason=str(e): self.ask(
-                    tr("Не удалось сохранить настройки"),
-                    tr("Изменения действуют до закрытия виджета.\n\n{}").format(reason)).exec())
+            self.warn_settings(tr("Не удалось сохранить настройки"),
+                               tr("Изменения действуют до закрытия виджета.\n\n{}").format(e))
 
     # --- рисование ----------------------------------------------------------
     def paintEvent(self, _):

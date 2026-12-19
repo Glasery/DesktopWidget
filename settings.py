@@ -6,7 +6,40 @@ from tempfile import NamedTemporaryFile
 INTERVALS = 1, 2, 3, 5, 10
 
 
-def load(path):
+class Store:
+    def __init__(self, path):
+        self.path, self.backup, self.error = path, None, None
+        self.cfg = normalize(None)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            self.error = str(e)
+            return
+        try:
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict):
+            self.cfg = normalize(data)
+            return
+        # До первой записи сохраним исходные байты, даже если испорчена кодировка.
+        try:
+            with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".bak",
+                                    delete=False) as out:
+                out.write(raw)
+            self.backup = out.name
+        except OSError as e:
+            self.error = str(e)
+
+    def save(self):
+        # Если прочитать или скопировать оригинал не удалось, не затираем его.
+        if self.error is None:
+            save(self.path, self.cfg)
+
+
+def normalize(data):
     cfg = {"pos": None, "interval": 2,
            "curtain": None, "curtain_solid": False,
            "theme": None, "steam": None, "pc": None,
@@ -15,13 +48,8 @@ def load(path):
            "top_cpu": 5, "top_memory": 5,
            "details": [], "unit": None, "graph": "line",
            "meter": "solid", "thickness": 4, "rest": False, "ip": True}
-    try:
-        data = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError):
+    if data is None:
         return cfg
-    if not isinstance(data, dict):
-        return cfg
-
     # В первых версиях язык не записывался, виджет был только русским.
     data.setdefault("lang", "ru")
     for old in "locked", "calendar":
@@ -57,7 +85,8 @@ def load(path):
 
 def save(path, cfg):
     """Заменяем файл лишь после успешной записи в той же папке."""
-    out = NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
+    out = NamedTemporaryFile("w", dir=path.parent, encoding="utf-8",
+                             errors="backslashreplace", delete=False)
     tmp = Path(out.name)
     try:
         with out:

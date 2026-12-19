@@ -2,6 +2,7 @@
 __pycache__/
 # своё на каждом компьютере
 config.json
+config.json.*.bak
 norms.json
 norms.tmp
 widget.pid
