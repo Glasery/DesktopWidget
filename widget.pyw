@@ -1969,15 +1969,39 @@ class Widget(QWidget):
 
 
 # --- запуск -------------------------------------------------------------------
-def autostart_on():
+def read_autostart():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            return bool(winreg.QueryValueEx(k, RUN_NAME)[0])
+            value, kind = winreg.QueryValueEx(k, RUN_NAME)
+            return value if kind == winreg.REG_SZ else None
+    except FileNotFoundError:
+        return ""
     except OSError:
-        return False
+        return None
+
+
+def owns_autostart(command):
+    if getattr(sys, "frozen", False):
+        expected = f'"{sys.executable}"'
+    else:
+        exe = Path(sys.executable).with_name("pythonw.exe")
+        expected = f'"{exe}" "{Path(__file__).resolve()}"'
+    return bool(command) and command.strip().casefold() == expected.casefold()
+
+
+def autostart_on():
+    return owns_autostart(read_autostart())
 
 
 def set_autostart(on):
+    current = read_autostart()
+    if current is None or on == owns_autostart(current):
+        return
+    if on and current:
+        question = tr("Заменить другую копию DesktopWidget в автозагрузке этой копией?")
+        if QMessageBox.question(None, "DesktopWidget", question, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes or read_autostart() != current:
+            return
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             exe = Path(sys.executable).with_name("pythonw.exe")
@@ -1988,17 +2012,6 @@ def set_autostart(on):
                 winreg.DeleteValue(k, RUN_NAME)
             except FileNotFoundError:
                 pass
-
-
-def heal_autostart():
-    """Папку виджета перенесли: автозапуск указывает на старое место, где его уже нет."""
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            paths = winreg.QueryValueEx(k, RUN_NAME)[0].split('"')[1::2]
-        if not all(Path(x).is_file() for x in paths):
-            set_autostart(True)
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":
@@ -2013,7 +2026,6 @@ if __name__ == "__main__":
         PID_FILE.write_text(" ".join(map(str, pids)))
     except OSError:  # папка только для чтения
         pass
-    heal_autostart()
     w = Widget()
     app.aboutToQuit.connect(w.sampler.norms.save)
     w.show()

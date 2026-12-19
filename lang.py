@@ -165,6 +165,9 @@ TEXTS = {
     "не найден": ("не знайдено", "not found"),
     "Находить автоматически": ("Знаходити автоматично", "Find automatically"),
     "Язык / Language": ("Мова / Language", "Language"),
+    "Заменить другую копию DesktopWidget в автозагрузке этой копией?": (
+        "Замінити іншу копію DesktopWidget в автозавантаженні цією копією?",
+        "Replace the other copy of DesktopWidget at Windows startup with this one?"),
     "Запускать вместе с Windows": ("Запускати разом із Windows", "Start with Windows"),
     "Закрыть виджет": ("Закрити віджет", "Close the widget"),
 }
