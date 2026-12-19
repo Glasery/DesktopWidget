@@ -369,13 +369,19 @@ class Background(threading.Thread):
 
     def step(self):
         if "disks" not in self.hidden:
-            count = len(self.disks)
-            self.disks = winstat.disks()
-            if len(self.disks) != count:
-                self.disks_changed()
+            self.poll_disks()
         if "net" not in self.hidden:
-            self.ip, self.ping = winstat.local_ip(), winstat.ping()
-            self.ready = True
+            self.poll_net()
+
+    def poll_disks(self):
+        count = len(self.disks)
+        self.disks = winstat.disks()
+        if len(self.disks) != count:
+            self.disks_changed()
+
+    def poll_net(self):
+        self.ip, self.ping = winstat.local_ip(), winstat.ping()
+        self.ready = True
 
 
 # --- шторка -------------------------------------------------------------------
