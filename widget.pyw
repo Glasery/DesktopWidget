@@ -594,6 +594,7 @@ class Curtain(QWidget):
         return self.locked and self.isVisible()
 
     def toggle_lock(self):
+        QToolTip.hideText()
         self.locked = not self.locked
         self.set_over(None)
         self.update()
@@ -984,6 +985,7 @@ class Widget(QWidget):
         self.reshape()
 
     def reshape(self):
+        QToolTip.hideText()
         self.save()
         self.fit()
         if self.curtain.isVisible():
@@ -1152,6 +1154,7 @@ class Widget(QWidget):
 
     def dress(self):
         """Фон под показателями: вместе со шторкой матовый или сплошной, без неё обычный."""
+        QToolTip.hideText()
         on, hwnd = self.curtain.isVisible(), int(self.winId())
         glass = on and not self.cfg["curtain_solid"] and frost(hwnd)
         if glass:  # размытие заливает и углы окна, поэтому их приходится срезать
@@ -1309,13 +1312,13 @@ class Widget(QWidget):
         else:
             spot, tip, y = QRectF(32, 2, WIDTH - 64, BAR - 2), "", BAR + 2
         if not self.curtain.held():  # под замком этих значков нет
-            for key, icon, x, tip in (("theme", "\ue790", 8, self.theme_tip()),
-                                      ("quit", "\ue711", WIDTH - 28, tr("Закрыть виджет"))):
+            for key, icon, x, icon_tip in (("theme", "\ue790", 8, self.theme_tip()),
+                                           ("quit", "\ue711", WIDTH - 28, tr("Закрыть виджет"))):
                 rect = QRectF(x, 8, 20, 20)
                 self.put(p, rect.y(), rect.height(), icon,
                          TEXT if self.hover == key else QColor(255, 255, 255, 50),
                          self.f_arrow, CENTER, rect.x(), rect.width())
-                self.hits.append((rect, key, tip))
+                self.hits.append((rect, key, icon_tip))
         self.hits.append((spot, "clock", tip))
         return y
 
