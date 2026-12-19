@@ -424,6 +424,24 @@ def desktop():
     return found
 
 
+def top_of_desktop(floor):
+    """Нижнее из окон «поверх всех» над рабочим столом, 0 - если таких нет.
+    None, если стол не поднят: между ними видны обычные программы."""
+    ours, pid = os.getpid(), W.DWORD()
+    while floor := user32.GetWindow(floor, 3):
+        if user32.GetWindowLongW(W.HWND(floor), -20) & 8:
+            return floor
+        user32.GetWindowThreadProcessId(W.HWND(floor), C.byref(pid))
+        if pid.value != ours and on_screen(floor):
+            return None
+    return 0
+
+
+def stay_in_peek(hwnd):
+    """Не прятать окно, пока мышь наведена на кнопку «Свернуть все окна»."""
+    C.windll.dwmapi.DwmSetWindowAttribute(W.HWND(hwnd), 12, C.byref(W.BOOL(True)), 4)
+
+
 def on_screen(hwnd):
     """Видно ли окно: показано, не свёрнуто, не спрятано системой и не пустое."""
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
@@ -544,7 +562,9 @@ class Curtain(QWidget):
     def reach(self):
         """Отступ справа, при котором шторка доходит до виджета с зазором EDGE."""
         area, edge = self.room(), self.widget.home().x() - EDGE
-        return area.right() + 1 - edge if edge - area.left() >= self.MIN else EDGE
+        # виджет отодвинули на другой монитор, а его место осталось на прежнем: там не мешает
+        inside = area.left() + self.MIN <= edge <= area.right() + 1 - EDGE
+        return area.right() + 1 - edge if inside else EDGE
 
     def wanted(self):
         area, saved = self.room(), self.widget.cfg["curtain"]
@@ -562,7 +582,7 @@ class Curtain(QWidget):
         if not self.pull:
             self.right = self.wanted()
         # верх и низ вровень с виджетом, но уменьшенный виджет не должен открыть низ стола
-        bottom, level = area.bottom() + 1 - EDGE, self.widget.corner().y() + self.widget.height()
+        bottom, level = area.bottom() + 1 - EDGE, area.top() + EDGE + self.widget.height()
         if bottom - ROW <= level < bottom:
             bottom = level
         rect = QRect(area.left(), area.top() + EDGE,
@@ -809,7 +829,7 @@ class Widget(QWidget):
         self.setAttribute(Qt.WA_AlwaysShowToolTips)
         self.setMouseTracking(True)
         self.setWindowTitle("DesktopWidget")
-        self.cfg = {"pos": None, "interval": 2,
+        self.cfg = {"pos": None, "corner": None, "interval": 2,
                     "curtain": None, "curtain_solid": False,
                     "theme": None, "steam": None, "pc": None,
                     "lang": None, "clock": None,
@@ -879,7 +899,7 @@ class Widget(QWidget):
         if self.cfg["pc"] == pc:
             return
         if self.cfg["pc"]:
-            self.cfg.update(pos=None, curtain=None, steam=None)
+            self.cfg.update(pos=None, corner=None, curtain=None, steam=None)
             try:
                 NORMS.unlink(missing_ok=True)
             except OSError:
@@ -1072,19 +1092,24 @@ class Widget(QWidget):
         return QPoint(max(area.left(), min(x, area.right() + 1 - self.width())),
                       max(area.top(), min(y, area.bottom() + 1 - self.height())))
 
-    def corner(self):
-        area = QGuiApplication.primaryScreen().availableGeometry()
+    def corner(self, point=None):
+        """Правый верхний угол монитора с этой точкой, а если такого нет - основного."""
+        screen = point and QGuiApplication.screenAt(point) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
         return self.fitted(area.right() + 1 - self.width() - EDGE, area.top() + EDGE)
 
     def home(self):
-        """Постоянное место: выбранное вручную или правый верхний угол."""
-        return self.cfg["pos"] and self.fitted(*self.cfg["pos"]) or self.corner()
+        """Постоянное место: выбранное вручную или угол выбранного монитора."""
+        corner = self.cfg["corner"]
+        return self.cfg["pos"] and self.fitted(*self.cfg["pos"]) \
+            or self.corner(corner and QPoint(*corner))
 
     def place(self):
         """Ставит куда положено, даже если окно сдвинула Windows."""
         at = self.away and self.fitted(self.away.x(), self.away.y()) or self.home()
         if at != self.pos():
             self.move(at)
+            self.fit()  # это мог быть другой монитор, а высота там своя
 
     def drop(self):
         """Отпустили мышью: рядом со своим местом или с углом - прилипает, иначе стоит тут."""
@@ -1093,22 +1118,30 @@ class Widget(QWidget):
 
         at = self.fitted(self.x(), self.y())
         if at:
-            self.away = None if near(at, self.home()) else \
-                self.corner() if near(at, self.corner()) else at
+            corner = self.corner(QRect(at, self.size()).center())
+            self.away = None if near(at, self.home()) else corner if near(at, corner) else at
         self.place()
 
     def pin(self):
-        """Исходное положение: правый верхний угол, что бы ни было выбрано раньше."""
-        self.away = self.cfg["pos"] = None
+        """Правый верхний угол того монитора, где виджет сейчас."""
+        screen, main = QGuiApplication.screenAt(self.geometry().center()), \
+            QGuiApplication.primaryScreen()
+        self.away = self.cfg["pos"] = self.cfg["corner"] = None
+        if screen and screen != main:  # монитор помним по его середине: имена бывают одинаковые
+            middle = screen.geometry().center()
+            self.cfg["corner"] = [middle.x(), middle.y()]
         self.save()
         self.place()
 
     def make_home(self):
-        self.cfg["pos"] = None if self.pos() == self.corner() else [self.x(), self.y()]
+        if self.pos() == self.corner(self.geometry().center()):
+            return self.pin()
+        self.cfg["pos"] = [self.x(), self.y()]
         self.away = None
         self.save()
 
     def showEvent(self, _):
+        stay_in_peek(int(self.winId()))
         QTimer.singleShot(0, self.stack)
 
     def layers(self):
@@ -1119,13 +1152,19 @@ class Widget(QWidget):
         """Кладёт окна прямо на рабочий стол, под все программы. Делать рабочий стол владельцем
         окон нельзя: это связывает ввод двух программ, и зависание одной вешает другую."""
         floor, ours = desktop(), [int(x.winId()) for x in self.layers()]
-        if not floor or not self.isVisible() or self.stacked(floor, ours):
+        if not floor or not self.isVisible() or self.stacked(floor, ours) \
+                and not any(map(user32.IsIconic, ours)):
             return
         for hwnd in ours:
+            if user32.IsIconic(hwnd):  # свернули вместе с программами
+                user32.ShowWindow(W.HWND(hwnd), 4)
             after = user32.GetWindow(floor, 3)
             if after != hwnd:
                 # 0x400: в обход Qt, которая любое перемещение превращает в «на самый низ»
                 user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x413)
+                # В Windows 11 прямо над поднятый стол окно может не лечь, тогда - выше всех обычных
+                if not above(hwnd, floor) and (after := top_of_desktop(floor)) is not None:
+                    user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x413)
             floor = hwnd
 
     @staticmethod
@@ -1156,6 +1195,7 @@ class Widget(QWidget):
             self.curtain.locked = False  # открывается всегда с открытым замком
             self.curtain.place()
             self.curtain.show()
+            stay_in_peek(int(self.curtain.winId()))
             self.dress()
             self.stack()
 
@@ -1449,8 +1489,7 @@ class Widget(QWidget):
         for disk in shown:
             name, free, total = disk
             a, b = fmt_disk(free), fmt_disk(total)
-            short = a[:-3] if a[-2:] == b[-2:] else a  # 33 / 345 ГБ, но 151 ГБ / 1,8 ТБ
-            items.append((tr("Диск {}:").format(name), f"{short} / {b}", int(low(disk)),
+            items.append((tr("Диск {}:").format(name), f"{a} / {b}", int(low(disk)),
                           tr("Свободно {} из {} ({}%)").format(a, b, round(100 * free / total))))
         y = self.head(p, y, tr(title), tr("ещё {}").format(extra) if extra and self.disk_n else "")
         return self.rows(p, y, items) + GAP
