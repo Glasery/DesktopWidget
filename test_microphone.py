@@ -2,11 +2,14 @@
 import runpy
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
+
+import audio
 
 Widget = runpy.run_path(str(Path(__file__).with_name("widget.pyw")))["Widget"]
 
@@ -26,11 +29,16 @@ class MicrophoneTests(unittest.TestCase):
         replacement.start()
         self.addCleanup(replacement.stop)
         self.mic = self.factory.return_value
+        self.mic.endpoint = "A"
+        self.mic.name = "USB"
         self.mic.read.return_value = (.25, False)
         w.cfg = {"hidden": [], "extra": [], "meter": "solid", "thickness": 4}
         w.mic, w.peak, w.mic_timer = None, None, QTimer(w)
+        w.mic_target = w.mic_gesture = None
+        w.k, w.grip = 1, None
         self.addCleanup(w.mic_timer.stop)
         w.curtain, w.audio, w.gpu, w.back, w.reshape = Mock(), Mock(), Mock(), Mock(), Mock()
+        w.curtain.held.return_value = False
         w.data, w.armed = {}, None
         w.hits, w.pressed, w.hover = [], None, None
         w.f_text = w.f_icon = w.font()
@@ -70,11 +78,51 @@ class MicrophoneTests(unittest.TestCase):
         w.set_block("mic", True)
         self.assertIn("mic", self.draw())
         w.set_volume(.75, "mic")
-        self.mic.set.assert_called_once_with(.75)
+        self.mic.set.assert_called_once_with(.75, "A")
         self.mic.mute.assert_not_called()
         w.audio.set.assert_not_called()
         self.mic.read.return_value = (.75, False)
         w.click("mic_mute")
-        self.mic.mute.assert_called_once_with(False)
+        self.mic.mute.assert_called_once_with(False, "A")
         self.assertTrue(w.mic_timer.isActive())
         w.audio.mute.assert_not_called()
+
+    def test_press_keeps_device_and_intent(self):
+        w = self.w
+        w.set_block("mic", True)
+        self.draw()
+        pos = next(rect.center() for rect, key, _ in w.hits if key == "mic_mute")
+        event = SimpleNamespace(button=lambda: Qt.LeftButton, position=lambda: pos,
+                                globalPosition=lambda: pos)
+        w.mousePressEvent(event)
+        self.mic.endpoint = "B"
+        self.mic.read.return_value = (.75, True)
+        w.data["mic"] = w.read_mic()
+        self.draw()
+        w.mouseReleaseEvent(event)
+        self.mic.mute.assert_called_once_with(True, "A")
+
+    def test_capture_checks_id_before_each_write(self):
+        with patch.object(audio, "_ole") as ole, patch.object(audio, "_call") as call:
+            ole.CoInitialize.return_value = 0
+            mic = audio.Volume(capture=True)
+            mic.vol = Mock()
+            mic.endpoint = "A"
+            with patch.object(mic, "_find", side_effect=lambda: setattr(mic, "endpoint", "B")) as find:
+                mic.mute(False, "A")
+                mic.set(.75, "A")
+                call.assert_not_called()
+                mic.mute(True, "B")
+                call.assert_called_once()
+                self.assertEqual(find.call_count, 3)
+
+    def test_keyboard_menu_keeps_command(self):
+        w = self.w
+        w.set_block("mic", True)
+        menu, title, mute, up, down = Mock(), Mock(), Mock(), Mock(), Mock()
+        menu.addAction.side_effect = [title, mute, up, down]
+        with patch.dict(self.module, QMenu=Mock(return_value=menu)):
+            menu.exec.return_value = mute
+            w.mic_menu()
+        self.assertIn("USB", menu.setAccessibleName.call_args.args[0])
+        self.mic.mute.assert_called_once_with(True, "A")

@@ -29,11 +29,41 @@ def _release(obj):
         _call(obj, 2)
 
 
+def _endpoint_id(dev):
+    """IMMDevice.GetId. Имя устройства не годится для сравнения двух одинаковых микрофонов."""
+    ident = C.c_void_p()
+    if _call(dev, 5, (C.c_void_p, C.addressof(ident))) or not ident:
+        return None
+    try:
+        return C.wstring_at(ident)
+    finally:
+        _ole.CoTaskMemFree(ident)
+
+
+def _device_name(dev):
+    """PKEY_Device_FriendlyName из хранилища свойств IMMDevice."""
+    store = C.c_void_p()
+    if _call(dev, 4, (W.DWORD, 0), (C.c_void_p, C.addressof(store))) or not store:
+        return ""
+    key = C.create_string_buffer(uuid.UUID("a45c254e-df1c-4efd-8020-67d146a850e0").bytes_le
+                                 + (14).to_bytes(4, "little"))
+    value = (C.c_uint64 * 3)()  # PROPVARIANT, 64-разрядная Windows
+    try:
+        if not _call(store, 5, (C.c_void_p, C.addressof(key)), (C.c_void_p, C.addressof(value))) \
+                and value[0] == 31 and value[1]:  # VT_LPWSTR
+            return C.wstring_at(value[1])
+        return ""
+    finally:
+        _ole.PropVariantClear(C.byref(value))
+        _release(store)
+
+
 class Volume:
     KEEP = 6  # с: поиск устройства - самая долгая часть, для показа хватит и такой давности
 
     def __init__(self, capture=False):
         self.capture = capture
+        self.endpoint, self.name = None, ""
         self.initialized = _ole.CoInitialize(None) >= 0
         self.enum = C.c_void_p()
         _ole.CoCreateInstance(_CLSID_ENUM, None, 1, _IID_ENUM, C.byref(self.enum))
@@ -51,6 +81,7 @@ class Volume:
 
     def _find(self):
         """Берёт устройство заново: наушники могли подключить только что."""
+        previous, self.endpoint = self.endpoint, None
         _release(self.vol)
         _release(self.meter)
         self.meter = C.c_void_p()
@@ -61,6 +92,12 @@ class Volume:
         try:
             if not _call(self.enum, 4, (C.c_int, int(self.capture)), (C.c_int, 1),
                          (C.c_void_p, C.addressof(dev))):
+                if self.capture:
+                    self.endpoint = _endpoint_id(dev)
+                    if not self.endpoint:
+                        return
+                    if self.endpoint != previous:
+                        self.name = _device_name(dev)
                 _call(dev, 3, (C.c_void_p, C.addressof(_IID_VOLUME)), (W.DWORD, 1),
                       (C.c_void_p, None), (C.c_void_p, C.addressof(self.vol)))
                 if self.capture and self.vol:
@@ -69,9 +106,10 @@ class Volume:
         finally:
             _release(dev)
 
-    def _change(self, index, *args):
-        if not self.capture:  # не включить другой микрофон при смене устройства
-            self._find()
+    def _change(self, index, *args, endpoint=None):
+        self._find()
+        if self.capture and (not endpoint or endpoint != self.endpoint):
+            return  # в начале жеста был другой микрофон
         if self.vol:
             _call(self.vol, index, *args, (C.c_void_p, None))
 
@@ -96,8 +134,8 @@ class Volume:
             return value.value
         return None
 
-    def set(self, level):
-        self._change(7, (C.c_float, min(1.0, max(0.0, level))))
+    def set(self, level, endpoint=None):
+        self._change(7, (C.c_float, min(1.0, max(0.0, level))), endpoint=endpoint)
 
-    def mute(self, on):
-        self._change(14, (W.BOOL, bool(on)))
+    def mute(self, on, endpoint=None):
+        self._change(14, (W.BOOL, bool(on)), endpoint=endpoint)
