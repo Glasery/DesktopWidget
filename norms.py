@@ -37,7 +37,7 @@ class Norms:
             self.db = {}
 
     def update(self, dt, cpu, mem, ram):
-        """cpu: {имя: % ЦП}, mem: {имя: байты}. Возвращает два словаря {имя: (уровень, почему)}."""
+        """Для каждого предупреждения возвращает уровень и функцию подсказки на текущем языке."""
         now, dt = time.time(), min(max(dt, .1), 60)
         k = 1 - math.exp(-dt / FAST)
         fast, cpu_flags, mem_flags = {}, {}, {}
@@ -50,16 +50,16 @@ class Norms:
 
             if f >= CPU_HEAVY:
                 cpu_flags[name] = (2 if f >= CPU_EXTREME else 1,
-                                   tr("Сильно грузит процессор: {}").format(_pct(f)))
+                                   lambda f=f: tr("Сильно грузит процессор: {}").format(_pct(f)))
             elif learned and f >= ONE_CORE and f >= 4 * r[0]:
-                cpu_flags[name] = (1, tr("Нетипично: сейчас {}, обычно {}")
-                                   .format(_pct(f), _pct(r[0])))
+                cpu_flags[name] = (1, lambda f=f, base=r[0]: tr("Нетипично: сейчас {}, обычно {}")
+                                   .format(_pct(f), _pct(base)))
             if m >= MEM_HEAVY * ram:
                 mem_flags[name] = (2 if m >= MEM_EXTREME * ram else 1,
-                                   tr("Занимает {}% всей памяти").format(round(100 * m / ram)))
+                                   lambda m=m: tr("Занимает {}% всей памяти").format(round(100 * m / ram)))
             elif learned and m >= 2**30 and m >= 2 * r[1]:
-                mem_flags[name] = (1, tr("Нетипично: сейчас {}, обычно {}")
-                                   .format(_gb(m), _gb(r[1])))
+                mem_flags[name] = (1, lambda m=m, base=r[1]: tr("Нетипично: сейчас {}, обычно {}")
+                                   .format(_gb(m), _gb(base)))
 
             r[2] += dt
             r[0] += max(1 - math.exp(-dt / CPU_NORM), dt / r[2]) * (c - r[0])

@@ -336,7 +336,11 @@ class Sampler:
         cpu_flags, mem_flags = self.norms.update(dt, cpu, mem, size)
 
         def top(names, values, flags, fmt):
-            return [(n, fmt(values[n]), *flags.get(n, (0, ""))) for n in names]
+            rows = []
+            for name in names:
+                lvl, why = flags.get(name, (0, None))
+                rows.append((name, fmt(values[name]), lvl, why() if why else ""))
+            return rows
 
         # Готовим строки один раз при первой отрисовке блока после замера.
         def cpu_rows():
@@ -969,8 +973,10 @@ class Widget(QWidget):
 
     def set_lang(self, code):
         self.cfg["lang"] = lang.use(code)
+        # Обновляем подписи из того же замера, не сбивая интервал счётчиков.
+        self.data.pop("cpu_top", None)
+        self.data.pop("mem_top", None)
         self.reshape()
-        QTimer.singleShot(300, self.tick)  # размеры и проценты программ уже готовы на прежнем
 
     def set_top(self, block, count):
         self.cfg["top_" + block] = count
@@ -1377,8 +1383,8 @@ class Widget(QWidget):
                 now = num(d["now_cores"][i], 0) if d["now_cores"] else "—"
                 self.hits.append((spot, None, tr("Логическое ядро {}: {}%").format(i + 1, now)))
             y = spots[-1].bottom() + 7
-        if "cpu_rows" in d:
-            d["cpu_top"], d["cpu_parts"] = d.pop("cpu_rows")()
+        if "cpu_top" not in d:
+            d["cpu_top"], d["cpu_parts"] = d["cpu_rows"]()
         y = self.rows(p, y, d["cpu_top"][:self.cpu_n])
         if self.cpu_n and self.cfg["rest"]:
             # программа, которая закрылась между опросами, есть только в общей нагрузке
@@ -1391,8 +1397,8 @@ class Widget(QWidget):
 
     def draw_memory(self, p, y):
         d = self.data
-        if "memory_rows" in d:
-            d["mem_top"] = d.pop("memory_rows")()
+        if "mem_top" not in d:
+            d["mem_top"] = d["memory_rows"]()
         used, size = d["mem"]
         pct = 100 * used / size
         y = self.head(p, y, tr("Память"),
