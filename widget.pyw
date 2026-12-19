@@ -3,7 +3,6 @@
 Перетаскивается мышью (временно, до возврата на место), щелчок по часам раскрывает календарь, правая кнопка - меню.
 """
 import ctypes as C
-import json
 import math
 import os
 import re
@@ -19,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import lang
+import settings
 from lang import num, tr
 
 try:
@@ -544,8 +544,6 @@ class Curtain(QWidget):
 
     def wanted(self):
         area, saved = self.room(), self.widget.cfg["curtain"]
-        if isinstance(saved, list):  # прежние настройки: [слева, (сверху,) справа(, снизу)]
-            saved = saved[len(saved) // 2]
         third = area.width() - area.width() // 3
         if saved == "full":
             return self.reach()
@@ -805,23 +803,8 @@ class Widget(QWidget):
         self.setAttribute(Qt.WA_AlwaysShowToolTips)
         self.setMouseTracking(True)
         self.setWindowTitle("DesktopWidget")
-        self.cfg = {"pos": None, "interval": 2,
-                    "curtain": None, "curtain_solid": False,
-                    "theme": None, "steam": None, "pc": None,
-                    "lang": None, "clock": None,
-                    "hidden": [], "extra": [], "compact": False,
-                    "top_cpu": 5, "top_memory": 5,
-                    "details": [], "unit": None, "graph": "line",
-                    "meter": "solid", "thickness": 4, "rest": False, "ip": True}
-        try:
-            # настройкам, в которых языка ещё нет: тогда виджет был только русским
-            self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
-        except (OSError, ValueError):
-            pass
-        for old in "locked", "calendar":  # осталось от прежних версий
-            self.cfg.pop(old, None)
-        if self.cfg.pop("sections", False):  # прежняя галочка «Полоски секциями»
-            self.cfg.update(meter="medium", thickness=7)
+        self.save_warned = False
+        self.cfg = settings.load(CONFIG)
         if self.cfg["meter"] not in SECTIONS:
             self.cfg["meter"] = "solid"
         if self.cfg["thickness"] not in dict(THICKNESS):
@@ -1169,9 +1152,13 @@ class Widget(QWidget):
 
     def save(self):
         try:
-            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False), "utf-8")
-        except OSError:  # папка только для чтения: работаем, просто не запоминаем
-            pass
+            settings.save(CONFIG, self.cfg)
+        except OSError as e:
+            if not self.save_warned:
+                self.save_warned = True
+                QTimer.singleShot(0, lambda reason=str(e): self.ask(
+                    tr("Не удалось сохранить настройки"),
+                    tr("Изменения действуют до закрытия виджета.\n\n{}").format(reason)).exec())
 
     # --- рисование ----------------------------------------------------------
     def paintEvent(self, _):
@@ -1941,7 +1928,7 @@ class Widget(QWidget):
 
         speed = menu.addMenu(tr("Обновлять каждые"))
         group = QActionGroup(speed)
-        for s in (1, 2, 3, 5, 10):
+        for s in settings.INTERVALS:
             a = speed.addAction(tr("{} с").format(s))
             a.setCheckable(True)
             a.setChecked(s == self.cfg["interval"])
