@@ -15,8 +15,19 @@ PYTHON = VENV / "Scripts" / "python.exe"
 
 
 def works():
-    return PYTHON.exists() and subprocess.run(
-        [str(PYTHON), "-c", "import PySide6.QtWidgets, pynvml"], capture_output=True).returncode == 0
+    if not PYTHON.exists():
+        return False
+    check = """import sys, PySide6.QtWidgets, pynvml
+from importlib.metadata import version
+print("Python", sys.version.split()[0])
+for name in ("PySide6_Essentials", "nvidia-ml-py"):
+    print(name, version(name))
+"""
+    result = subprocess.run([str(PYTHON), "-c", check], capture_output=True, text=True)
+    if result.returncode:
+        return False
+    print(result.stdout, end="")
+    return True
 
 
 def make_link():
