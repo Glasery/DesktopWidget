@@ -157,6 +157,7 @@ user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 user32.GetWindow.argtypes = [W.HWND, W.UINT]
 user32.GetWindow.restype = W.HWND
 user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [W.HWND]
+user32.ShowWindow.argtypes = user32.GetWindowLongW.argtypes = [W.HWND, C.c_int]
 WINEVENTPROC = C.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
 user32.SetWinEventHook.argtypes = [W.UINT, W.UINT, W.HMODULE, WINEVENTPROC, W.DWORD, W.DWORD,
                                    W.UINT]
@@ -412,12 +413,15 @@ def above(high, low):
 
 
 def desktop():
-    """Верхнее из окон рабочего стола. По Win+D проводник поднимает их над программами."""
-    found, w = user32.FindWindowW("Progman", None), None
+    """По Win+D проводник поднимает окно со значками. Не всякое WorkerW принадлежит столу."""
+    shell = user32.FindWindowW("Progman", None)
+    if shell and user32.FindWindowExW(shell, None, "SHELLDLL_DefView", None):
+        return shell
+    w = None
     while w := user32.FindWindowExW(None, w, "WorkerW", None):
-        if user32.IsWindowVisible(w) and above(w, found):
-            found = w
-    return found
+        if user32.IsWindowVisible(w) and user32.FindWindowExW(w, None, "SHELLDLL_DefView", None):
+            return w
+    return shell
 
 
 def on_screen(hwnd):
@@ -619,6 +623,11 @@ class Curtain(QWidget):
     def showEvent(self, _):
         self.dress()
         self.cover()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self.widget.stack)
 
     def hideEvent(self, _):
         self.guard.stop()
@@ -1102,6 +1111,11 @@ class Widget(QWidget):
     def showEvent(self, _):
         QTimer.singleShot(0, self.stack)
 
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self.stack)
+
     def layers(self):
         """Окна виджета снизу вверх."""
         return ([self.curtain] if self.curtain.isVisible() else []) + [self]
@@ -1109,12 +1123,24 @@ class Widget(QWidget):
     def stack(self):
         """Кладёт окна прямо на рабочий стол, под все программы. Делать рабочий стол владельцем
         окон нельзя: это связывает ввод двух программ, и зависание одной вешает другую."""
-        floor, ours = desktop(), [int(x.winId()) for x in self.layers()]
-        if not floor or not self.isVisible() or self.stacked(floor, ours):
+        if not self.isVisible():
+            return
+        floor = desktop()
+        if not floor:
+            return
+        ours = [int(x.winId()) for x in self.layers()]
+        # У свёрнутого окна порядок может оставаться правильным. Не перехватываем фокус.
+        for hwnd in ours:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        if self.stacked(floor, ours):
             return
         for hwnd in ours:
             after = user32.GetWindow(floor, 3)
             if after != hwnd:
+                # Не наследовать «поверх всех окон» от соседа над рабочим столом.
+                if after and user32.GetWindowLongW(after, -20) & 8:  # WS_EX_TOPMOST
+                    after = None  # HWND_TOP среди обычных окон
                 # 0x400: в обход Qt, которая любое перемещение превращает в «на самый низ»
                 user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x413)
             floor = hwnd
