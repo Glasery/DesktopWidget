@@ -86,7 +86,7 @@ class DesktopTests(unittest.TestCase):
     def test_raised_desktop_below_topmost_neighbor(self):
         self.api.GetWindow.return_value = 40
         self.api.GetWindowLongW.return_value = 8
-        with patch.dict(self.module, on_screen=lambda hwnd: True):
+        with patch.dict(self.module, on_screen=lambda hwnd: True, above=lambda high, low: True):
             Widget.stack(self.widget)
         self.assertEqual(self.api.SetWindowPos.call_args_list, [
             call(20, None, 0, 0, 0, 0, 0x413), call(30, None, 0, 0, 0, 0, 0x413)])

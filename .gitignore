@@ -4,6 +4,8 @@ build/
 dist/
 # своё на каждом компьютере
 config.json
+config.tmp
+config.bak
 norms.json
 norms.tmp
 widget.pid

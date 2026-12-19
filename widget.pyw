@@ -3,7 +3,6 @@
 Перетаскивается мышью (временно, до возврата на место), щелчок по часам раскрывает календарь, правая кнопка - меню.
 """
 import ctypes as C
-import json
 import math
 import os
 import re
@@ -19,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import lang
+import settings
 from lang import num, tr
 
 try:
@@ -888,7 +888,7 @@ class Widget(QWidget):
         self.setAttribute(Qt.WA_AlwaysShowToolTips)
         self.setMouseTracking(True)
         self.setWindowTitle("DesktopWidget")
-        self.cfg = {"pos": None, "corner": None, "interval": 2,
+        defaults = {"pos": None, "corner": None, "interval": 2,
                     "curtain": None, "curtain_solid": False,
                     "theme": None, "steam": None, "pc": None,
                     "lang": None, "clock": None,
@@ -896,11 +896,7 @@ class Widget(QWidget):
                     "top_cpu": 5, "top_memory": 5,
                     "details": [], "unit": None, "graph": "line",
                     "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False}
-        try:
-            # настройкам, в которых языка ещё нет: тогда виджет был только русским
-            self.cfg.update({"lang": "ru", **json.loads(CONFIG.read_text("utf-8"))})
-        except (OSError, ValueError):
-            pass
+        self.cfg, self.can_save = settings.load(CONFIG, defaults)
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
         if self.cfg.pop("sections", False):  # прежняя галочка «Полоски секциями»
@@ -1236,13 +1232,16 @@ class Widget(QWidget):
     def stack(self):
         """Кладёт окна прямо на рабочий стол, под все программы. Делать рабочий стол владельцем
         окон нельзя: это связывает ввод двух программ, и зависание одной вешает другую."""
-        floor, ours = desktop(), [int(x.winId()) for x in self.layers()]
-        if not floor or not self.isVisible() or self.stacked(floor, ours) \
-                and not any(map(user32.IsIconic, ours)):
+        if not self.isVisible():
+            return
+        ours = [int(x.winId()) for x in self.layers()]
+        for hwnd in ours:  # свернули вместе с программами; фокус не забираем
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 4)
+        floor = desktop()  # пока Проводник перезапускается, стола нет
+        if not floor or self.stacked(floor, ours):
             return
         for hwnd in ours:
-            if user32.IsIconic(hwnd):  # свернули вместе с программами
-                user32.ShowWindow(W.HWND(hwnd), 4)
             after = user32.GetWindow(floor, 3)
             if after != hwnd:
                 # Не наследовать «поверх всех окон» от соседа над рабочим столом.
@@ -1306,8 +1305,10 @@ class Widget(QWidget):
         self.dress()
 
     def save(self):
+        if not self.can_save:
+            return
         try:
-            CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False), "utf-8")
+            settings.save(CONFIG, self.cfg)
         except OSError:  # папка только для чтения: работаем, просто не запоминаем
             pass
 
@@ -2113,7 +2114,7 @@ class Widget(QWidget):
 
         speed = menu.addMenu(tr("Обновлять каждые"))
         group = QActionGroup(speed)
-        for s in (1, 2, 3, 5, 10):
+        for s in settings.INTERVALS:
             a = speed.addAction(tr("{} с").format(s))
             a.setCheckable(True)
             a.setChecked(s == self.cfg["interval"])
