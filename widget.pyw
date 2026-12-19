@@ -1032,13 +1032,18 @@ class Widget(QWidget):
         blank = QPixmap(1, 1)
         p = QPainter(blank)
         self.cpu_n = self.mem_n = self.disk_n = 0
-        bare, disks = math.ceil(self.draw(p)), len(self.data["disks"])
+        disks = len(self.data["disks"])
         want = {x: self.cfg["top_" + x] if self.cfg["compact"] else TOP_MAX
                 for x in ("memory", "cpu") if self.shows(x)}
         tops = {x: min(TOP_MIN, n) for x, n in want.items()}
         least = sum(tops.values())
-        bare += ROW * bool(self.cfg["rest"] and want.get("cpu"))
-        self.k = min(1.0, room / (bare + ROW * (least + min(disks, DISKS_MIN))))
+        rows = ROW * (least + min(disks, DISKS_MIN))
+        # Прежде чем уменьшать шрифт, ужимаем отступы и высоту графиков.
+        for self.gap, self.plot_height in ((GAP, graphs.HEIGHT), (8, graphs.CELL)):
+            bare = math.ceil(self.draw(p)) + ROW * bool(self.cfg["rest"] and want.get("cpu"))
+            if bare + rows <= room:
+                break
+        self.k = min(1.0, room / (bare + rows))
         lines = int((room / self.k - bare) / ROW + .001)
         self.disk_n = min(disks, lines - least)
         for _ in range(lines - self.disk_n - least):  # остаток - по строке тому, кто короче
@@ -1305,7 +1310,7 @@ class Widget(QWidget):
                 text=TEXT, dim=DIM, faint=FAINT, halo=HALO, accent=ACCENT), day if dated else "")
             p.restore()
             spot, tip = QRectF((WIDTH - w) / 2, y, w, h), f"{day} {now.year}"
-            y += h + (GAP if dated else 24 if h == clocks.DIAL else 10)
+            y += h + (self.gap if dated else 24 if h == clocks.DIAL else 10)
         else:
             spot, tip, y = QRectF(32, 2, WIDTH - 64, BAR - 2), "", BAR + 2
         if not self.curtain.held():  # под замком этих значков нет
@@ -1353,7 +1358,7 @@ class Widget(QWidget):
             color = ON_ACCENT if day == today else FAINT if day.month != month else \
                 ACCENT if i % 7 > 4 else TEXT
             self.put(p, yy, ROW, str(day.day), color, self.f_text, CENTER, x, cw)
-        return y + 6 * ROW + GAP + 3
+        return y + 6 * ROW + self.gap + 3
 
     def draw_cpu(self, p, y):
         d = self.data
@@ -1378,7 +1383,7 @@ class Widget(QWidget):
                 tr("Остальное"), f"{num(rest)}%", 0,
                 tr("Процессы ниже в списке, сама Windows и программы,\n"
                    "которые закрылись между обновлениями"))])
-        return y + GAP
+        return y + self.gap
 
     def draw_memory(self, p, y):
         d = self.data
@@ -1390,11 +1395,11 @@ class Widget(QWidget):
         if self.has("memory_line"):
             y = self.draw_line(p, y, "memory", MEM_LOAD)
         self.rows(p, y, d["mem_top"][:self.mem_n])
-        return y + ROW * self.mem_n + GAP
+        return y + ROW * self.mem_n + self.gap
 
     def draw_line(self, p, y, name, limits):
         """График в процентах: процессор или память."""
-        rect, past = QRectF(PAD, y + 2, INNER, graphs.HEIGHT), self.past[name]
+        rect, past = QRectF(PAD, y + 2, INNER, self.plot_height), self.past[name]
         graphs.plot(p, rect, past, [(0, ACCENT)], 100, self.cfg["graph"], (limits, LEVELS))
         if seen := past.seen():
             self.hits.append((rect, None, tr("За {} мин: в среднем {}%, пик {}%").format(
@@ -1411,7 +1416,7 @@ class Widget(QWidget):
             x += p.fontMetrics().horizontalAdvance(text) + 9
         self.put(p, y, graphs.CAPTION, tr("пик {}").format(fmt_speed(max(peaks), unit)),
                  DIM, self.f_small, RIGHT)
-        rect = QRectF(PAD, y + graphs.CAPTION + 2, INNER, graphs.HEIGHT)
+        rect = QRectF(PAD, y + graphs.CAPTION + 2, INNER, self.plot_height)
         # отдача под приёмом: он обычно важнее
         graphs.plot(p, rect, past, [(1, UP), (0, DOWN)], max(QUIET, 1.05 * max(peaks)),
                     self.cfg["graph"])
@@ -1444,13 +1449,13 @@ class Widget(QWidget):
             items.append((tr("Диск {}:").format(name), f"{short} / {b}", int(low(disk)),
                           tr("Свободно {} из {} ({}%)").format(a, b, round(100 * free / total))))
         y = self.head(p, y, tr(title), tr("ещё {}").format(extra) if extra and self.disk_n else "")
-        return self.rows(p, y, items) + GAP
+        return self.rows(p, y, items) + self.gap
 
     def draw_gpu(self, p, y):
         g = self.data["gpu"]
         if not g:
             return self.rows(p, self.head(p, y, tr("Видеокарта"), ""),
-                             [(tr("нет данных"), "")]) + GAP
+                             [(tr("нет данных"), "")]) + self.gap
         t, util = g["temp"], g["util"] or 0
         lvl = level(t or 0, GPU_TEMP)
 
@@ -1461,13 +1466,13 @@ class Widget(QWidget):
             f"{num(g['used'] / 2**30)} / {g['total'] / 2**30:.0f} {tr('ГБ')}"
         if self.gpu.other:
             y = self.head(p, y, self.gpu.name, val(g["util"], "%"), util)
-            return self.rows(p, y, [(tr("Видеопамять"), vram)]) + GAP
+            return self.rows(p, y, [(tr("Видеопамять"), vram)]) + self.gap
         y = self.head(p, y, self.gpu.name, val(t, " °C"), util, 0, lvl, 3,
                       TEXT if t is None else LEVELS[lvl])
         return self.rows(p, y, [
             (tr("Загрузка"), val(g["util"], "%")), (tr("Видеопамять"), vram),
             (tr("Питание / вентилятор"),
-             f"{val(g['power'], ' ' + tr('Вт'))} / {val(g['fan'], '%')}")]) + GAP
+             f"{val(g['power'], ' ' + tr('Вт'))} / {val(g['fan'], '%')}")]) + self.gap
 
     def draw_net(self, p, y):
         ready, ping, ip = self.data["net"]
@@ -1475,7 +1480,7 @@ class Widget(QWidget):
         value = "…" if not ready else tr("нет") if offline else \
             tr("есть  ·  {} мс").format(ping or "<1")
         graph, speed = self.has("net_line"), self.has("speed")
-        tall = (graphs.CAPTION + graphs.HEIGHT + 9) / ROW if graph else 0
+        tall = (graphs.CAPTION + self.plot_height + 9) / ROW if graph else 0
         y = self.head(p, y, tr("Интернет"), value, alert=2 if offline else 0,
                       rows=self.cfg["ip"] + 2 * speed + tall,
                       value_color=LEVELS[2] if offline else LEVELS[0] if ready else DIM)
@@ -1488,7 +1493,7 @@ class Widget(QWidget):
                      for i, name in enumerate(("Приём", "Отдача"))]
         if self.cfg["ip"]:
             items.append((tr("Локальный IP"), ip or (tr("нет сети") if ready else "…")))
-        return self.rows(p, y, items) + GAP
+        return self.rows(p, y, items) + self.gap
 
     def draw_volume(self, p, y):
         vol = self.data["volume"]
