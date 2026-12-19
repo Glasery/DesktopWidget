@@ -4,6 +4,10 @@
 
 *A lightweight Windows 10 desktop widget (English, Ukrainian and Russian UI): clock, calendar, system monitor and a privacy curtain for screen sharing. Download `DesktopWidget.zip` from [Releases](https://github.com/Glasery/DesktopWidget/releases/latest), unpack it and run `DesktopWidget.exe`; no Python needed.*
 
+## [⬇ Скачать DesktopWidget.zip](https://github.com/Glasery/DesktopWidget/releases/latest/download/DesktopWidget.zip)
+
+Готовая программа, около 21 МБ. Python и другие программы не нужны: распакуйте архив и запустите `DesktopWidget.exe`. Подробности в разделе [Установка](#установка), все версии в [Releases](https://github.com/Glasery/DesktopWidget/releases).
+
 ![Виджет в трёх видах](docs/widget.png)
 
 ## Что умеет
@@ -20,9 +24,9 @@
 
 ## Установка
 
-Есть два способа. Виджет в обоих один и тот же.
+Есть два способа, выберите один. Виджет в обоих один и тот же. Если не знаете, какой нужен, берите первый: скачать, распаковать, запустить.
 
-### Готовый exe, Python не нужен
+### Способ 1. Готовый exe, Python не нужен
 
 1. Скачайте [`DesktopWidget.zip`](https://github.com/Glasery/DesktopWidget/releases/latest/download/DesktopWidget.zip) (около 21 МБ).
 2. Распакуйте архив целиком в постоянную папку, например в «Документы». Прямо из архива не запускайте: рядом с `DesktopWidget.exe` должна лежать папка `_internal`.
@@ -37,7 +41,7 @@
 
 **Переход с версии на Python:** закройте старый виджет, скопируйте его `config.json` в папку с exe, запустите exe, затем снимите и снова поставьте галочку автозапуска.
 
-### Через Python
+### Способ 2. Через Python
 
 1. Установите 64-разрядный [Python](https://www.python.org/downloads/) 3.10 или новее.
 2. Скачайте этот репозиторий: **Code → Download ZIP**, и распакуйте в любую папку.
@@ -45,8 +49,6 @@
 4. Автозапуск: правой кнопкой по виджету → **Запускать вместе с Windows**.
 
 Если папку переместили, запустите `setup.bat` ещё раз.
-
-Собрать exe самому: `pip install -r requirements.txt pyinstaller==6.22.3`, затем `pyinstaller exe.spec`. Архив появится в папке `dist`.
 
 ## Как пользоваться
 
@@ -82,6 +84,19 @@
 ## Темы
 
 ![Все 16 тем](docs/themes.png)
+
+## Для разработчиков
+
+Этот раздел не нужен, чтобы пользоваться виджетом: готовый exe уже лежит в [Releases](https://github.com/Glasery/DesktopWidget/releases/latest).
+
+Если вы изменили код и хотите собрать из него свой exe, понадобится Python:
+
+```
+pip install -r requirements.txt pyinstaller==6.22.3
+pyinstaller exe.spec
+```
+
+Архив появится в папке `dist`. На других компьютерах он работает без Python.
 
 ## Лицензия
 
