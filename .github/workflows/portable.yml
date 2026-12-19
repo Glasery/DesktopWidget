@@ -7,7 +7,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/portable.yml'
-      - 'build_portable.py'
+      - '*.py'
       - 'requirements*.txt'
       - 'widget.pyw'
       - 'licenses/**'
@@ -32,7 +32,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: portable-win-x64
-          path: dist/DesktopWidget-win-x64.zip
+          path: |
+            dist/DesktopWidget.exe
+            dist/DesktopWidget-win-x64.zip
           if-no-files-found: error
           compression-level: 0
 
@@ -47,8 +49,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: portable-win-x64
-      - name: Attach tested ZIP to the published release
+      - name: Attach tested EXE and ZIP to the published release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" DesktopWidget-win-x64.zip --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" DesktopWidget.exe DesktopWidget-win-x64.zip --repo "$GITHUB_REPOSITORY"
