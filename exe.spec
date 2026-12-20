@@ -4,11 +4,15 @@
 """
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.win32 import versioninfo as v
 
-VERSION = 1, 0, 4, 0
+sys.path.insert(0, SPECPATH)
+from updates import VERSION as RELEASE
+
+VERSION = *RELEASE, 0
 NAME = "DesktopWidget"
 text = ".".join(map(str, VERSION[:3]))
 info = v.VSVersionInfo(v.FixedFileInfo(VERSION, VERSION), [

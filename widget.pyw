@@ -37,6 +37,8 @@ except ImportError as e:  # у pythonw нет консоли, и ошибка о
                                 tr("Виджет не запустился"), 0x30)
     sys.exit(1)
 
+import screens
+import updates
 import winstat
 from audio import Volume
 from norms import Norms
@@ -117,6 +119,7 @@ BUTTONS = (("curtain", "\ue746", "Шторка: скрыть рабочий ст
            ("computer", "\ue7f8", "Этот компьютер"),
            ("recycle", "\ue74d", "Корзина"),
            ("display", "\ue7f4", "Экран"),
+           ("mirror", "\uebc6", "Дублировать экран: на телевизор или второй монитор"),
            ("sound", "\ue7f6", "Звук"),
            ("power", "\ue945", "Питание и спящий режим"),
            ("update", "\ue895", "Центр обновления Windows"),
@@ -173,6 +176,7 @@ user32.SetWindowPos.argtypes = [W.HWND, W.HWND] + [C.c_int] * 4 + [W.UINT]
 kernel32 = C.WinDLL("kernel32", use_last_error=True)
 kernel32.CreateMutexW.restype = W.HANDLE
 kernel32.CreateMutexW.argtypes = [C.c_void_p, W.BOOL, W.LPCWSTR]
+kernel32.CloseHandle.argtypes = [W.HANDLE]
 
 
 def use_theme(name):
@@ -893,6 +897,7 @@ class StayMenu(QMenu):
 
 class Widget(QWidget):
     disks_changed = Signal()
+    mirrored = Signal(int)
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
@@ -909,7 +914,7 @@ class Widget(QWidget):
                     "top_cpu": 5, "top_memory": 5,
                     "details": [], "unit": None, "graph": "line",
                     "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False,
-                    "front": False, "tray": False, "plots_off": []}
+                    "front": False, "tray": False, "plots_off": [], "screens": None}
         self.cfg, self.can_save = settings.load(CONFIG, defaults)
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
@@ -940,6 +945,8 @@ class Widget(QWidget):
                      "disks": graphs.History()}
         self.disk_load, self.drives = winstat.DiskLoad(lambda: self.drives), []
         self.disks_changed.connect(self.refresh_disks, Qt.QueuedConnection)
+        self.mirroring = False  # экран переключается прямо сейчас
+        self.mirrored.connect(self.mirror_done, Qt.QueuedConnection)
         self.back = Background(self.disks_changed.emit)
         self.back.hidden = tuple(self.cfg["hidden"])
         self.cfg["curtain_solid"] = False  # первый раз шторка всегда открывается матовой
@@ -962,6 +969,7 @@ class Widget(QWidget):
         self.seconds.timeout.connect(self.beat)
         self.clock_area = QRect()  # её одну и перерисовываем, когда идут секунды
         self.tray = None
+        self.updater = self.fresh = None  # окно обновления; папка с готовой новой версией
         self.data = self.collect()
         self.fit()
         if CHECK_PORTABLE:
@@ -1059,7 +1067,7 @@ class Widget(QWidget):
                 "volume": self.audio.read() if self.shows("volume") else None,
                 "mic": self.mic.read() if self.cfg["mic"] else None,
                 "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else [],
-                "drives": drives}
+                "drives": drives, "mirror": self.mirror_on()}
 
     def set_block(self, block, on):
         """Показать или скрыть блок либо кнопку. False, если для кнопки нет места."""
@@ -1904,7 +1912,8 @@ class Widget(QWidget):
             left = (WIDTH - count * (w + gap) + gap) / 2
             rect = QRectF(left + place * (w + gap), y + line * (32 + gap), w, 32)
             hot = self.hover == key
-            on = key == "curtain" and self.curtain.isVisible()
+            on = key == "curtain" and self.curtain.isVisible() or \
+                key == "mirror" and self.data["mirror"]
             self.box(p, rect, ACCENT if on else QColor(255, 255, 255, 45 if hot else 16), 6)
             self.put(p, rect.y(), 32, icon, LEVELS[2] if hot and key in CONFIRM
                      else ON_ACCENT if on else TEXT,
@@ -2050,6 +2059,8 @@ class Widget(QWidget):
                 self.run(what)
         elif key == "steam":
             self.open_steam()
+        elif key == "mirror":
+            self.mirror()
         else:
             self.run(key)
         self.update()
@@ -2103,6 +2114,31 @@ class Widget(QWidget):
                 self.ask(tr("Не открылось"), tr("{}: Windows не смогла это выполнить.\n\n{}")
                          .format(tr(name), e.strerror)).exec()
 
+    def mirror_on(self):
+        return self.shows("buttons") and self.shows("mirror") and screens.current() == "clone"
+
+    def mirror(self):
+        """Дублирует экран или возвращает, как было. Экраны гаснут на секунду-другую,
+        поэтому переключаем в стороне, чтобы виджет не замер."""
+        if self.mirroring:
+            return
+        self.mirroring, now = True, screens.current()
+        if now != "clone":
+            self.cfg["screens"] = now
+            self.save()
+        threading.Thread(target=lambda before=self.cfg["screens"]:
+                         self.mirrored.emit(screens.toggle(before)), daemon=True).start()
+
+    @Slot(int)
+    def mirror_done(self, code):
+        self.mirroring = False
+        self.data["mirror"] = self.mirror_on()
+        self.update()
+        if code:
+            why = tr("Второй экран не найден. Подключите телевизор или монитор, включите его "
+                     "и попробуйте ещё раз.") if code == screens.NO_SECOND else C.FormatError(code)
+            self.ask(tr("Экран не дублируется"), why).exec()
+
     def open_steam(self):
         given = self.cfg["steam"]
         path = Path(given) if given else find_steam()
@@ -2148,6 +2184,21 @@ class Widget(QWidget):
         if path:
             self.set_steam(str(Path(path)))
         return bool(path)
+
+    def find_update(self):
+        if not self.updater:
+            from update_window import UpdateWindow
+            self.updater = UpdateWindow(HERE, self.take_update)
+        self.updater.begin()
+
+    def take_update(self, new):
+        """Новая версия скачана и проверена: закрываемся, заменит файлы запуск внизу."""
+        if self.curtain.isVisible():  # перезапуск убрал бы её посреди звонка
+            return tr("Шторка открыта, а при обновлении она закроется. Уберите её и обновите "
+                      "виджет ещё раз.")
+        self.fresh = new
+        self.updater.hide()
+        self.leave()
 
     def leave(self):
         QApplication.quit()
@@ -2368,6 +2419,8 @@ class Widget(QWidget):
         check(tr("Значок в трее"), self.cfg["tray"], self.set_tray)
         check(tr("Запускать вместе с Windows"), autostart_on(), set_autostart)
         menu.addSeparator()
+        menu.addAction(tr("Проверить обновления (сейчас {})").format(updates.text(updates.VERSION)),
+                       self.find_update)
         menu.addAction(tr("Закрыть виджет"), self.leave)
         menu.exec(pos)
         menu.deleteLater()
@@ -2428,17 +2481,30 @@ if __name__ == "__main__":
         sys.exit()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    # python из .venv - это пара процессов: маленький загрузчик и сам виджет
-    pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
-    try:
-        PID_FILE.write_text(" ".join(map(str, pids)))
-    except OSError:  # папка только для чтения
-        pass
     heal_autostart()
     w = Widget()
     app.aboutToQuit.connect(w.sampler.norms.save)
     w.show()
+    # python из .venv - это пара процессов: маленький загрузчик и сам виджет
+    pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
+    try:  # только после show: по этому файлу прежняя версия узнаёт, что обновление удалось
+        PID_FILE.write_text(" ".join(map(str, pids)))
+    except OSError:  # папка только для чтения
+        pass
+    if FROZEN:
+        threading.Thread(target=updates.clean, args=(HERE,), daemon=True).start()
     code = app.exec()
     if PID_FILE.exists() and PID_FILE.read_text().split()[0] == str(os.getpid()):
         PID_FILE.unlink()
+    if w.fresh:
+        w.hide()
+        if w.tray:
+            w.tray.hide()
+        kernel32.CloseHandle(mutex)  # иначе новая версия решит, что виджет уже запущен
+        if not updates.install(w.fresh, Path(sys.executable).resolve(), PID_FILE):
+            why = tr("Новая версия не запустилась, поэтому возвращена прежняя. Настройки на месте.")
+            box = threading.Thread(target=user32.MessageBoxW, args=(  # в этом потоке окно закроет Qt
+                None, why, tr("Обновление виджета"), 0x40030))
+            box.start()
+            box.join()
     sys.exit(code)

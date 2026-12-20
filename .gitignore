@@ -9,4 +9,5 @@ config.bak
 norms.json
 norms.tmp
 widget.pid
+DesktopWidget.update/
 *.lnk
