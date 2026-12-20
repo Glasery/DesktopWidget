@@ -29,7 +29,7 @@ class WidgetTestCase(unittest.TestCase):
         # Пропускаем запуск фонового потока и установку оконного перехватчика.
         w = self.w = Widget.__new__(Widget)
         QWidget.__init__(w)
-        w.cfg = {"hidden": [], "extra": []}
+        w.cfg = {"hidden": [], "extra": [], "front": False}
         w.run, w.sampler, w.leave, w.open_steam = Mock(), Mock(), Mock(), Mock()
         w.dress, w.stack, w.paintEvent = Mock(), Mock(), Mock()
         w.arm_timer = QTimer(w)

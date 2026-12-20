@@ -23,10 +23,10 @@ from lang import num, tr
 
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, Slot
-    from PySide6.QtGui import (QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter,
+    from PySide6.QtGui import (QActionGroup, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter,
                                QPainterPath, QPen, QPixmap, QPolygonF, QRegion)
-    from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox, QToolTip,
-                                   QWidget)
+    from PySide6.QtWidgets import (QApplication, QFileDialog, QMenu, QMessageBox,
+                                   QSystemTrayIcon, QToolTip, QWidget)
 
     import clocks
     import graphs
@@ -100,8 +100,10 @@ MONTHS_GEN = ("января февраля марта апреля мая июн
               "октября ноября декабря")
 DAYS = "понедельник вторник среда четверг пятница суббота воскресенье"
 BLOCKS = (("clock", "Часы"), ("calendar", "Календарь"), ("cpu", "Процессор"),
-          ("memory", "Память"), ("page", "Подкачка"), ("disks", "Диски"), ("gpu", "Видеокарта"),
+          ("memory", "Память"), ("page", "Подкачка"), ("disks", "Диски"),
+          ("gpu", "Видеокарта"), ("load", "Загрузка дисков"), ("plots", "Графики дисков"),
           ("net", "Интернет"), ("volume", "Громкость"), ("buttons", "Кнопки внизу"))
+OPTIONAL = "load", "plots"  # блоки, которых нет, пока не включат
 COMPRESSED = "MemCompression", "Memory Compression"
 
 BUTTONS = (("curtain", "\ue746", "Шторка: скрыть рабочий стол на время звонка"),
@@ -157,10 +159,10 @@ user32.FindWindowExW.restype = W.HWND
 user32.FindWindowExW.argtypes = [W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR]
 user32.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 user32.IsWindow.argtypes = [W.HWND]
-user32.GetForegroundWindow.restype = W.HWND
 user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 user32.GetWindow.argtypes = [W.HWND, W.UINT]
-user32.GetWindow.restype = W.HWND
+user32.GetWindow.restype = user32.GetForegroundWindow.restype = W.HWND
+user32.SetForegroundWindow.argtypes = [W.HWND]
 user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [W.HWND]
 user32.ShowWindow.argtypes = user32.GetWindowLongW.argtypes = [W.HWND, C.c_int]
 WINEVENTPROC = C.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
@@ -895,7 +897,8 @@ class Widget(QWidget):
                     "hidden": [], "extra": [], "compact": False,
                     "top_cpu": 5, "top_memory": 5,
                     "details": [], "unit": None, "graph": "line",
-                    "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False}
+                    "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False,
+                    "front": False, "tray": False, "plots_off": []}
         self.cfg, self.can_save = settings.load(CONFIG, defaults)
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
@@ -922,7 +925,9 @@ class Widget(QWidget):
         self.audio, self.mic = Volume(), Volume(True)
         self.traffic, self.cores = winstat.Traffic(), winstat.Cores()
         self.past = {"cpu": graphs.History(), "memory": graphs.History(),
-                     "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN)}
+                     "net": graphs.History(), "cores": graphs.History(graphs.CORE_SPAN),
+                     "disks": graphs.History()}
+        self.disk_load, self.drives = winstat.DiskLoad(lambda: self.drives), []
         self.disks_changed.connect(self.refresh_disks, Qt.QueuedConnection)
         self.back = Background(self.disks_changed.emit)
         self.back.hidden = tuple(self.cfg["hidden"])
@@ -935,11 +940,17 @@ class Widget(QWidget):
         self.moved = False
         self.layout_key = None
         self.k = 1.0  # во сколько раз виджет уменьшен, чтобы влезть в экран
-        self.full = self.cpu_n = self.mem_n = self.disk_n = 0  # высота до уменьшения и строки
+        self.full = self.cpu_n = self.mem_n = self.disk_n = self.plot_n = 0  # высота и строки
+        self.plot_at, self.plot_slim = 0, False  # первый видимый график диска; подпись на нём
+        self.plot_area = None  # где колёсико листает графики дисков
         self.split = 0  # где кончается календарь и начинается полупрозрачная часть
         self.month = None  # (год, месяц), если в календаре открыт не текущий
         self.arm_timer = QTimer(self, singleShot=True, interval=6000)
         self.arm_timer.timeout.connect(self.disarm)
+        self.seconds = QTimer(self, singleShot=True)
+        self.seconds.timeout.connect(self.beat)
+        self.clock_area = QRect()  # её одну и перерисовываем, когда идут секунды
+        self.tray = None
         self.data = self.collect()
         self.fit()
         if CHECK_PORTABLE:
@@ -948,8 +959,10 @@ class Widget(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(self.cfg["interval"] * 1000)
+        self.beat()
         self.front_proc = WINEVENTPROC(self.on_front)  # ссылку держим, пока жив виджет
         self.hook = user32.SetWinEventHook(3, 3, None, self.front_proc, 0, 0, 0)
+        self.show_tray()
 
     def settle(self):
         """Папку перенесли на другой компьютер: место, размеры, путь и нормы там свои."""
@@ -972,15 +985,20 @@ class Widget(QWidget):
         at, (used, size) = time.monotonic(), data["mem"]
         self.past["cpu"].add(at, (data["cpu"],))
         self.past["memory"].add(at, (100 * used / size,))
-        # сеть и ядра опрашиваем, только пока их показывают
+        # сеть, ядра и загрузку дисков опрашиваем, только пока их показывают
         for name, source, on in (("net", self.traffic, self.has("speed") or self.has("net_line")),
-                                 ("cores", self.cores, self.has("cores"))):
+                                 ("cores", self.cores, self.has("cores")),
+                                 ("disks", self.disk_load, self.busy_disks())):
             data["now_" + name] = values = source.read() if on else source.forget()
             if values:
                 self.past[name].add(at, values)
             elif not on:
                 self.past[name].clear()
         return data
+
+    def busy_disks(self):
+        """Нужна ли занятость дисков: числами или графиками."""
+        return any(map(self.shows, OPTIONAL))
 
     def has(self, detail):
         """Включён ли график или скорость: сам и блок, в котором он живёт."""
@@ -996,6 +1014,11 @@ class Widget(QWidget):
             self.cores.read()
         self.reshape()
 
+    def set_disk_graph(self, letter, on):
+        off = {*self.cfg["plots_off"]}
+        self.cfg["plots_off"] = sorted(off - {letter} if on else off | {letter})
+        self.reshape()
+
     def set_graph(self, style):
         self.cfg["graph"] = style
         self.save()
@@ -1006,7 +1029,7 @@ class Widget(QWidget):
         self.reshape()
 
     def shows(self, block):
-        if block in ICONS and block not in USUAL:
+        if block in OPTIONAL or block in ICONS and block not in USUAL:
             return block in self.cfg["extra"]
         return block not in self.cfg["hidden"]
 
@@ -1017,11 +1040,15 @@ class Widget(QWidget):
 
     def devices(self):
         """Всё, кроме программ. Скрытое не опрашиваем."""
-        b = self.back
+        b, drives = self.back, winstat.drives() if self.busy_disks() else []
+        if drives != self.drives:  # показания лежат по порядку букв, а он сменился
+            self.drives = drives
+            self.past["disks"].clear()
         return {"gpu": self.gpu.read() if self.shows("gpu") else None,
                 "volume": self.audio.read() if self.shows("volume") else None,
                 "mic": self.mic.read() if self.cfg["mic"] else None,
-                "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else []}
+                "net": (b.ready, b.ping, b.ip), "disks": b.disks if self.shows("disks") else [],
+                "drives": drives}
 
     def set_block(self, block, on):
         """Показать или скрыть блок либо кнопку. False, если для кнопки нет места."""
@@ -1033,11 +1060,13 @@ class Widget(QWidget):
         if not on and block in ("buttons", self.armed):
             self.disarm()  # вопрос о перезагрузке исчезает вместе с кнопкой
         seen = {k: on if k == block else self.shows(k) for k, *_ in BLOCKS + BUTTONS}
-        extra = [k for k in ICONS if k not in USUAL]
+        extra = [*OPTIONAL] + [k for k in ICONS if k not in USUAL]  # пока не включат, их нет
         hidden = [k for k in seen if not seen[k] and k not in extra]
         self.cfg["extra"] = [k for k in extra if seen[k]]
         self.cfg["hidden"], self.back.hidden = hidden, tuple(hidden)
         self.back.wake.set()
+        if on and block in OPTIONAL and not self.past["disks"].seen():
+            self.disk_load.read()  # точка отсчёта: проценты будут уже при следующем обновлении
         self.data.update(self.devices())
         self.reshape()
         return True
@@ -1078,6 +1107,7 @@ class Widget(QWidget):
         if self.curtain.isVisible():
             self.curtain.place()
         self.update()
+        self.beat()
 
     @Slot()
     def refresh_disks(self):
@@ -1098,6 +1128,15 @@ class Widget(QWidget):
         if self.grip is None:
             self.place()
         self.update()
+
+    def beat(self):
+        """Секунды на часах. Рисуются только часы и только если этот вид показывает секунды."""
+        if not self.shows("clock") or self.cfg["clock"] not in clocks.LIVE:
+            self.seconds.stop()
+            return
+        self.data["now"] = now = datetime.now()
+        self.update(self.clock_area)
+        self.seconds.start(1005 - now.microsecond // 1000)
 
     def shown_month(self):
         now = self.data["now"]
@@ -1125,7 +1164,8 @@ class Widget(QWidget):
                self.cfg["ip"], self.cfg["mic"], self.cfg["compact"],
                self.cfg["top_cpu"], self.cfg["top_memory"],
                bool(self.data["gpu"]), bool(self.gpu.other),
-               self.data["volume"] is None, len(self.data["disks"]))
+               self.data["volume"] is None, len(self.data["disks"]),
+               tuple(self.data["drives"]), tuple(self.cfg["plots_off"]))
         if key == self.layout_key:
             return
         self.layout_key = key
@@ -1138,8 +1178,12 @@ class Widget(QWidget):
         tops = {x: min(TOP_MIN, n) for x, n in want.items()}
         least = sum(tops.values())
         rows = ROW * (least + min(disks, DISKS_MIN))
-        # Прежде чем уменьшать шрифт, ужимаем отступы и высоту графиков.
-        for self.gap, self.plot_height in ((GAP, graphs.HEIGHT), (8, graphs.CELL)):
+        # Прежде чем уменьшать шрифт, ужимаем отступы и высоту графиков, потом подписи
+        # графиков дисков кладём на сами графики, а если и так тесно - диски листаются.
+        plots = len(self.plotted()) if self.shows("plots") else 0
+        for self.gap, self.plot_height, self.plot_slim, self.plot_n in (
+                (GAP, graphs.HEIGHT, False, plots), (8, graphs.CELL, False, plots),
+                *((8, graphs.CELL, True, n) for n in range(plots, 0, -1))):
             bare = math.ceil(self.draw(p)) + ROW * bool(self.cfg["rest"] and want.get("cpu"))
             if bare + rows <= room:
                 break
@@ -1218,7 +1262,66 @@ class Widget(QWidget):
 
     def showEvent(self, _):
         stay_in_peek(int(self.winId()))
+        self.let_rise()
         QTimer.singleShot(0, self.stack)
+
+    def let_rise(self):
+        """Без этого Qt при каждом щелчке отправляет окно в самый низ. Окно не пересоздаётся."""
+        self.windowHandle().setFlag(Qt.WindowStaysOnBottomHint, not self.cfg["front"])
+
+    def set_front(self, on):
+        """Поверх всех окон или, как обычно, на рабочем столе."""
+        self.cfg["front"] = on
+        self.save()
+        self.let_rise()
+        if not on:
+            user32.SetWindowPos(int(self.winId()), -2, 0, 0, 0, 0, 0x413)  # HWND_NOTOPMOST
+        self.stack()
+
+    def rise(self, hwnd):
+        """Держит виджет поверх окон, но под игрой или видео на весь экран."""
+        tray, front = user32.FindWindowW("Shell_TrayWnd", None), user32.GetForegroundWindow()
+        if tray and Strip.sunk(tray, self.screen()):
+            if above(hwnd, front):
+                user32.SetWindowPos(hwnd, front, 0, 0, 0, 0, 0x413)
+        elif not user32.GetWindowLongW(hwnd, -20) & 8:  # WS_EX_TOPMOST
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x413)
+
+    def set_tray(self, on):
+        self.cfg["tray"] = on
+        self.save()
+        self.show_tray()
+
+    def show_tray(self):
+        """Значок возле часов Windows: по щелчку то же меню, что у виджета."""
+        if self.cfg["tray"] and not self.tray:
+            self.tray = QSystemTrayIcon(self.tray_icon(), self)
+            self.tray.setToolTip("DesktopWidget")
+            self.tray.activated.connect(self.tray_menu)
+            self.tray.show()
+        elif not self.cfg["tray"] and self.tray:
+            self.tray.hide()
+            self.tray.deleteLater()
+            self.tray = None
+
+    @staticmethod
+    def tray_icon():
+        image = QPixmap(32, 32)
+        image.fill(Qt.transparent)
+        p = QPainter(image)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(ACCENT, 3))
+        p.setBrush(QColor(28, 30, 34))
+        p.drawEllipse(QRectF(2, 2, 28, 28))
+        p.setPen(QPen(QColor(255, 255, 255), 3, Qt.SolidLine, Qt.RoundCap))
+        p.drawPolyline([QPointF(16, 8), QPointF(16, 16), QPointF(22, 19)])
+        p.end()
+        return QIcon(image)
+
+    def tray_menu(self, reason):
+        if reason in (QSystemTrayIcon.Context, QSystemTrayIcon.Trigger):
+            user32.SetForegroundWindow(int(self.winId()))  # иначе меню не закроется щелчком мимо
+            self.open_menu(QCursor.pos())
 
     def changeEvent(self, e):
         super().changeEvent(e)
@@ -1238,6 +1341,8 @@ class Widget(QWidget):
         for hwnd in ours:  # свернули вместе с программами; фокус не забираем
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, 4)
+        if self.cfg["front"]:
+            self.rise(ours.pop())
         floor = desktop()  # пока Проводник перезапускается, стола нет
         if not floor or self.stacked(floor, ours):
             return
@@ -1313,7 +1418,7 @@ class Widget(QWidget):
             pass
 
     # --- рисование ----------------------------------------------------------
-    def paintEvent(self, _):
+    def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.scale(self.k, self.k)
@@ -1325,11 +1430,16 @@ class Widget(QWidget):
         p.setPen(QPen(LINE, 1))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(frame, 12, 12)
-        self.draw(p)
+        if self.clock_area.contains(e.rect()):  # прошла секунда: остальное не изменилось
+            known, self.hits = self.hits, []
+            self.draw_clock(p, PAD)
+            self.hits = known
+        else:
+            self.draw(p)
 
     def draw(self, p):
         """Рисует всё и возвращает нижний край. Заодно запоминает, куда можно нажать."""
-        self.hits = []
+        self.hits, self.plot_area = [], None
         y = self.draw_clock(p, PAD)
         if self.shows("calendar"):
             y = self.draw_calendar(p, y)
@@ -1341,6 +1451,7 @@ class Widget(QWidget):
             y = self.draw_data(q, y)
             q.end()
             del self.hits[known:]  # иначе всё было бы видно в подсказках
+            self.plot_area = None
         else:
             y = self.draw_data(p, y)
         y = self.draw_volume(p, y)
@@ -1349,6 +1460,7 @@ class Widget(QWidget):
     def draw_data(self, p, y):
         for part, *blocks in ((self.draw_cpu, "cpu"), (self.draw_memory, "memory"),
                               (self.draw_storage, "page", "disks"), (self.draw_gpu, "gpu"),
+                              (self.draw_load, "load"), (self.draw_plots, "plots"),
                               (self.draw_net, "net")):
             if any(map(self.shows, blocks)):
                 y = part(p, y)
@@ -1449,9 +1561,11 @@ class Widget(QWidget):
             clocks.draw(p, style, now, SimpleNamespace(
                 text=TEXT, dim=DIM, faint=FAINT, halo=HALO, accent=ACCENT), day if dated else "")
             p.restore()
+            self.clock_area = QRectF(0, y * self.k, WIDTH * self.k, h * self.k).toAlignedRect()
             spot, tip = QRectF((WIDTH - w) / 2, y, w, h), f"{day} {now.year}"
             y += h + (self.gap if dated else 24 if h == clocks.DIAL else 10)
         else:
+            self.clock_area = QRect()
             spot, tip, y = QRectF(32, 2, WIDTH - 64, BAR - 2), "", BAR + 2
         if not self.curtain.held():  # под замком этих значков нет
             for key, icon, x, icon_tip in (("theme", "\ue790", 8, self.theme_tip()),
@@ -1589,6 +1703,90 @@ class Widget(QWidget):
                           tr("Свободно {} из {} ({}%)").format(a, b, round(100 * free / total))))
         y = self.head(p, y, tr(title), tr("ещё {}").format(extra) if extra and self.disk_n else "")
         return self.rows(p, y, items) + self.gap
+
+    def disk_label(self, p, i, x, y, backed=False):
+        """Буква и занятость диска; возвращает начало подсказки."""
+        letters, now = self.data["drives"], self.data.get("now_disks")
+        known = now and len(now) == len(letters)
+        value, name = f"{num(now[i], 0)}%" if known else "…", letters[i] + ":"
+        lvl = level(now[i], CPU_LOAD) if known else 0
+        p.setFont(self.f_small)
+        at = x + p.fontMetrics().horizontalAdvance(name) + 4
+        if backed:  # подпись лежит на графике
+            w = at - x + p.fontMetrics().horizontalAdvance(value) + 6
+            self.box(p, QRectF(x - 3, y, w, graphs.CAPTION), clocks.faded(HALO, 235), 3)
+        self.put(p, y, graphs.CAPTION, name, DIM, self.f_small, x=x)
+        self.put(p, y, graphs.CAPTION, value, LEVELS[lvl] if lvl else TEXT, self.f_small, x=at)
+        return tr("Диск {} занят {} времени").format(letters[i], value)
+
+    def draw_load(self, p, y):
+        """Занятость всех дисков числами, по четыре в строке."""
+        count, w = len(self.data["drives"]), INNER / 4
+        y = self.head(p, y, tr("Загрузка дисков"), "")
+        for i in range(count):
+            spot = QRectF(PAD + i % 4 * w, y + i // 4 * ROW, w, ROW)
+            self.hits.append((spot, None, self.disk_label(p, i, spot.x(), spot.y() + 1)))
+        return y + math.ceil(count / 4) * ROW + self.gap
+
+    def plotted(self):
+        """Номера дисков, отмеченных для графиков."""
+        return [i for i, x in enumerate(self.data["drives"]) if x not in self.cfg["plots_off"]]
+
+    def draw_plots(self, p, y):
+        """Графики занятости на всю ширину. Если места мало, подпись ложится на сам график,
+        а когда не помещаются и такие, диски листаются стрелками или колёсиком."""
+        picked, past, top, n = self.plotted(), self.past["disks"], y, self.plot_n
+        self.plot_at = max(0, min(self.plot_at, len(picked) - n))
+        y = self.head(p, y, tr("Графики дисков"), "")
+        if len(picked) > n:
+            self.draw_pager(p, top + 9, self.plot_at + 1, self.plot_at + n, len(picked))
+        for i in picked[self.plot_at:self.plot_at + n]:
+            seen = past.seen(i)
+            peak = num(max(seen), 0) if seen else ""
+            rect = QRectF(PAD, y if self.plot_slim else y + graphs.CAPTION + 3, INNER,
+                          self.plot_height)
+            graphs.plot(p, rect, past, [(i, ACCENT)], 100, self.cfg["graph"], (CPU_LOAD, LEVELS))
+            if self.plot_slim:
+                tip = self.disk_label(p, i, PAD + 4, y + 3, True)
+            else:
+                tip = self.disk_label(p, i, PAD, y + 1)
+                if seen:
+                    self.put(p, y + 1, graphs.CAPTION, tr("пик {}").format(peak + "%"), DIM,
+                             self.f_small, RIGHT)
+            if seen:
+                tip += "\n" + tr("За {} мин: в среднем {}%, пик {}%").format(
+                    graphs.SPAN // 60, num(sum(seen) / len(seen), 0), peak)
+            self.hits.append((QRectF(PAD, y, INNER, rect.bottom() - y), None, tip))
+            y = rect.bottom() + (3 if self.plot_slim else 5)
+        if not picked:
+            y = self.rows(p, y, [(tr("диски не выбраны"), "")])
+        if len(picked) > n:
+            self.plot_area = QRectF(0, top, WIDTH, y - top)
+        return y + self.gap
+
+    def draw_pager(self, p, y, first, last, count):
+        """Справа в заголовке: стрелки и какие диски сейчас видны."""
+        span = f"{first}–{last}" if last > first else str(first)
+        text = tr("{} из {}").format(span, count)
+        p.setFont(self.f_small)
+        w = p.fontMetrics().horizontalAdvance(text) + 4
+        x = WIDTH - PAD - w - 34
+        self.put(p, y, 20, text, DIM, self.f_small, CENTER, x + 17, w)
+        for key, icon, x, tip in (("plots prev", "\ue76b", x - 3, tr("Предыдущие диски")),
+                                  ("plots next", "\ue76c", x + w + 17, tr("Следующие диски"))):
+            self.put(p, y, 20, icon, ACCENT if self.hover == key else DIM, self.f_arrow,
+                     CENTER, x, 20)
+            self.hits.append((QRectF(x, y - 2, 20, 24), key, tip))
+
+    def flip_plots(self, step):
+        """Следующие или предыдущие диски, по кругу."""
+        last = len(self.plotted()) - self.plot_n
+        at = self.plot_at + step * self.plot_n
+        if step > 0:
+            self.plot_at = 0 if self.plot_at >= last else min(at, last)
+        else:
+            self.plot_at = last if self.plot_at <= 0 else max(at, 0)
+        self.update()
 
     def draw_gpu(self, p, y):
         g = self.data["gpu"]
@@ -1790,6 +1988,9 @@ class Widget(QWidget):
             self.set_volume(self.data[name][0] + e.angleDelta().y() / 120 * .02, name)
         elif key == "theme" and e.angleDelta().y():
             self.next_theme(-1 if e.angleDelta().y() > 0 else 1)
+        elif self.plot_area and e.angleDelta().y() \
+                and self.plot_area.contains(e.position() / self.k):
+            self.flip_plots(-1 if e.angleDelta().y() > 0 else 1)
 
     def drag_volume(self, mouse_x, name="volume"):
         x, w = self.slider()
@@ -1812,6 +2013,8 @@ class Widget(QWidget):
             return  # у часов есть только двойной щелчок
         if key in ("prev", "next"):
             self.flip_month(1 if key == "next" else -1)
+        elif key in ("plots prev", "plots next"):
+            self.flip_plots(1 if key == "plots next" else -1)
         elif key == "today":
             self.month = None
         elif key.startswith("mute "):
@@ -1850,6 +2053,8 @@ class Widget(QWidget):
 
     def set_theme(self, name):
         self.cfg["theme"] = use_theme(name)
+        if self.tray:
+            self.tray.setIcon(self.tray_icon())
         self.save()
         self.dress()
         self.curtain.update()
@@ -1974,6 +2179,9 @@ class Widget(QWidget):
                "Сначала отключите одну из лишних.").format(IN_ROW * BUTTON_ROWS, IN_ROW)).exec())
 
     def contextMenuEvent(self, e):
+        self.open_menu(e.globalPos())
+
+    def open_menu(self, pos):
         if self.curtain.held():
             return  # отсюда можно закрыть виджет вместе со шторкой
         menu = QMenu(self)
@@ -1991,11 +2199,23 @@ class Widget(QWidget):
         blocks = StayMenu(tr("Блоки"), menu)
         menu.addMenu(blocks)
         toggles = {}
+
+        def row(name, block, title):
+            a = blocks.addAction(tr(title))
+            a.setCheckable(True)
+            a.setChecked(self.cfg[name])
+            if block:
+                a.setEnabled(self.shows(block))
+                toggles[block].toggled.connect(a.setEnabled)
+            a.toggled.connect(lambda on: self.set_row(name, on))
+
         for key, title in BLOCKS:
             a = toggles[key] = blocks.addAction(tr(title))
             a.setCheckable(True)
             a.setChecked(self.shows(key))
             a.toggled.connect(lambda on, a=a, key=key: self.toggle(a, key, on))
+            if key == "volume":  # микрофон рядом со звуком, от его галочки не зависит
+                row("mic", None, "Громкость микрофона")
         blocks.addSeparator()
         height, tops = QActionGroup(blocks), []
         for title, compact in (("На всю высоту: больше программ", False),
@@ -2031,6 +2251,14 @@ class Widget(QWidget):
             a.setEnabled(self.shows(block))  # живёт внутри блока, без него негде показать
             toggles[block].toggled.connect(a.setEnabled)
             a.toggled.connect(lambda on, key=key: self.set_detail(key, on))
+        drives = StayMenu(tr("Диски на графиках"), details)
+        details.addMenu(drives).setEnabled(self.shows("plots"))
+        toggles["plots"].toggled.connect(drives.menuAction().setEnabled)
+        for letter in winstat.drives():
+            a = drives.addAction(tr("Диск {}").format(letter))
+            a.setCheckable(True)
+            a.setChecked(letter not in self.cfg["plots_off"])
+            a.toggled.connect(lambda on, letter=letter: self.set_disk_graph(letter, on))
         views = StayMenu(tr("Вид графиков"), details)
         details.addMenu(views)
         group = QActionGroup(views)
@@ -2053,16 +2281,8 @@ class Widget(QWidget):
             a.triggered.connect(lambda _=False, unit=unit: self.set_unit(unit))
             group.addAction(a)
 
-        for name, block, title in (("rest", "cpu", "Строка «Остальное» у процессора"),
-                                   ("ip", "net", "Строка «Локальный IP»"),
-                                   ("mic", None, "Громкость микрофона")):
-            a = blocks.addAction(tr(title))
-            a.setCheckable(True)
-            a.setChecked(self.cfg[name])
-            if block:
-                a.setEnabled(self.shows(block))
-                toggles[block].toggled.connect(a.setEnabled)
-            a.toggled.connect(lambda on, name=name: self.set_row(name, on))
+        row("rest", "cpu", "Строка «Остальное» у процессора")
+        row("ip", "net", "Строка «Локальный IP»")
 
         buttons = StayMenu(tr("Кнопки внизу"), menu)
         menu.addMenu(buttons).setEnabled(self.shows("buttons"))
@@ -2080,10 +2300,13 @@ class Widget(QWidget):
         menu.addMenu(faces).setEnabled(self.shows("clock"))
         toggles["clock"].toggled.connect(faces.menuAction().setEnabled)
         group = QActionGroup(faces)
+        center = StayMenu(tr("Время в центре"), faces)
         for style, title in clocks.STYLES:
-            if style == "digital":
+            if style in clocks.GROUPS:
                 faces.addSeparator()
-            a = faces.addAction(tr(title))
+            if style == clocks.CENTER[0]:
+                faces.addMenu(center)
+            a = (center if style in clocks.CENTER else faces).addAction(tr(title))
             a.setCheckable(True)
             a.setChecked(style == self.cfg["clock"])
             a.triggered.connect(lambda _=False, style=style: self.set_clock(style))
@@ -2134,10 +2357,12 @@ class Widget(QWidget):
             a.setChecked(code == self.cfg["lang"])
             a.triggered.connect(lambda _=False, code=code: self.set_lang(code))
             group.addAction(a)
+        check(tr("Поверх всех окон"), self.cfg["front"], self.set_front)
+        check(tr("Значок в трее"), self.cfg["tray"], self.set_tray)
         check(tr("Запускать вместе с Windows"), autostart_on(), set_autostart)
         menu.addSeparator()
         menu.addAction(tr("Закрыть виджет"), self.leave)
-        menu.exec(e.globalPos())
+        menu.exec(pos)
         menu.deleteLater()
 
 

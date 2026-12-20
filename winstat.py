@@ -218,17 +218,75 @@ class CardCounters:
 
 def disks():
     """[(буква, свободно, всего)] для несъёмных дисков."""
-    out, mask = [], _k32.GetLogicalDrives()
-    for i in range(26):
-        root = f"{chr(65 + i)}:\\"
-        if mask >> i & 1 and _k32.GetDriveTypeW(C.c_wchar_p(root)) == 3:
-            try:
-                u = shutil.disk_usage(root)
-            except OSError:
-                continue
-            if u.total:
-                out.append((root[0], u.free, u.total))
+    out = []
+    for letter in drives():
+        try:
+            u = shutil.disk_usage(f"{letter}:\\")
+        except OSError:
+            continue
+        if u.total:
+            out.append((letter, u.free, u.total))
     return out
+
+
+def drives():
+    """Буквы несъёмных дисков. К самим дискам не обращается."""
+    mask = _k32.GetLogicalDrives()
+    return [chr(65 + i) for i in range(26) if mask >> i & 1
+            and _k32.GetDriveTypeW(C.c_wchar_p(f"{chr(65 + i)}:\\")) == 3]
+
+
+class _DiskPerformance(C.Structure):
+    _fields_ = [(n, C.c_longlong) for n in ("read", "written", "read_time", "write_time", "idle")
+                ] + [(n, W.DWORD) for n in ("reads", "writes", "queue", "splits")] + [
+        ("at", C.c_longlong), ("number", W.DWORD), ("manager", W.WCHAR * 8)]
+
+
+_k32.CreateFileW.restype = W.HANDLE
+_k32.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE]
+_k32.DeviceIoControl.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p, W.DWORD,
+                                 C.c_void_p, C.c_void_p]
+_k32.CloseHandle.argtypes = [W.HANDLE]
+
+
+class DiskLoad:
+    """Какую часть времени диск был занят, в % между двумя опросами, для каждой буквы.
+
+    Windows сама ведёт этот счёт, а открываем мы том без доступа к данным: спящий диск не будим."""
+
+    def __init__(self, letters):
+        self.letters, self.prev, self.last = letters, {}, None
+
+    @staticmethod
+    def _counters(letter):
+        h = _k32.CreateFileW(f"\\\\.\\{letter}:", 0, 3, None, 3, 0, None)
+        if h in (None, W.HANDLE(-1).value):
+            return None
+        p, n = _DiskPerformance(), W.DWORD()
+        try:  # IOCTL_DISK_PERFORMANCE
+            done = _k32.DeviceIoControl(h, 0x70020, None, 0, C.byref(p), C.sizeof(p),
+                                        C.byref(n), None)
+        finally:
+            _k32.CloseHandle(h)
+        return (p.idle, p.at) if done else None
+
+    def read(self):
+        """Значения в порядке букв; None, пока сравнивать не с чем."""
+        now = {x: self._counters(x) for x in self.letters()}
+        if now and now.keys() == self.prev.keys():
+            spans = [(a, b) for a, b in zip(self.prev.values(), now.values())]
+            if any(a and b and b[1] - a[1] < 10**6 for a, b in spans):
+                return self.last  # прошло меньше 0,1 с
+            self.last = tuple(
+                min(100.0, max(0.0, 100 - 100 * (b[0] - a[0]) / (b[1] - a[1]))) if a and b else 0.0
+                for a, b in spans)
+        else:
+            self.last = None
+        self.prev = now
+        return self.last
+
+    def forget(self):
+        self.prev, self.last = {}, None
 
 
 class _Core(C.Structure):

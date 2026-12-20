@@ -19,7 +19,7 @@ class DesktopTests(unittest.TestCase):
         windows.start()
         self.addCleanup(windows.stop)
 
-        self.widget = Mock()
+        self.widget = Mock(cfg={"front": False})
         self.widget.winId.return_value = 30
         self.widget.curtain.winId.return_value = 20
         self.widget.layers.side_effect = lambda: Widget.layers(self.widget)
