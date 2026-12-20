@@ -7,9 +7,10 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainterPath, QPen, QPolygonF, QTransform
 
-from panels import RED, faded, font
+from panels import FINE, RED, faded, font
 
 NIGHT, WHITE = QColor(28, 30, 34), QColor(244, 245, 247)
+LCD = *FINE[:3], "11111000100010000010000011000101110", *FINE[4:]  # у тройки прямой верх
 
 
 # --- общее ----------------------------------------------------------------------
@@ -70,13 +71,46 @@ def _time(p, now, f, color):
     p.drawText(QRectF(-50, -30, 100, 60), Qt.AlignCenter, f"{now:%H:%M}")
 
 
+def _cells(now, font57, space, colon):
+    """Время в сетке 5 x 7: горящие и погасшие клетки (столбец, строка) и ширина всего."""
+    lit, unlit, x = [], [], 0
+    for i, n in enumerate(f"{now:%H%M}"):
+        for k, on in enumerate(font57[int(n)]):
+            (lit if on == "1" else unlit).append((x + k % 5, k // 5))
+        x += 5 + (colon if i == 1 else space)
+        if i == 1:
+            lit += [(x - (colon + 1) / 2, row) for row in (2, 4)]
+    return lit, unlit, x - space
+
+
+def _board(p, now, color):
+    """Точечное табло: круглые лампочки, погасшие чуть видны."""
+    lit, unlit, wide = _cells(now, FINE, .7, 2)
+    for cells, shade, size in ((unlit, faded(WHITE, 26), 1.7), (lit, faded(color, 70), 3.6),
+                               (lit, color, 2.3)):
+        p.setPen(QPen(shade, size, Qt.SolidLine, Qt.RoundCap))
+        p.drawPoints([QPointF(3 * (x - (wide - 1) / 2), 3 * y - 9) for x, y in cells])
+
+
+def _screen(p, now, color):
+    """Матричный экран автомобильной приборки: линия в одну точку, точки почти вплотную."""
+    lit, _, wide = _cells(now, LCD, 1, 3)
+    boxes = [QRectF(2.5 * (x - wide / 2), 3 * y - 11, 2.1, 2.6) for x, y in lit]
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(faded(color, 40), 1.6))
+    p.drawRects(boxes)
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawRects(boxes)
+
+
 # --- стили ----------------------------------------------------------------------
 def drops(p, now, ink):
-    """Кольцо и сплошные капли."""
+    """Кольцо, сплошные капли и точечное табло."""
     p.setPen(QPen(faded(ink.text, 46), 7))
     p.setBrush(Qt.NoBrush)
     p.drawEllipse(QPointF(0, 0), 64, 64)
-    _time(p, now, font(24, QFont.DemiBold), ink.text)
+    _board(p, now, ink.accent)
     _hands(p, now, (_drop(69, 49, 7.5), ink.text), (_drop(69, 37, 3.4), ink.accent), ink.halo)
 
 
@@ -103,7 +137,7 @@ def bare(p, now, ink):
 
 
 def rally(p, now, ink):
-    """Тахометр: по секции на минуту, горят те, что прошли."""
+    """Тахометр: по секции на минуту, горят те, что прошли, а время - как на экране приборки."""
     p.setPen(Qt.NoPen)
     for i in range(60):
         p.setBrush(ink.accent if i < now.minute else faded(ink.text, 28))
@@ -111,10 +145,8 @@ def rally(p, now, ink):
         p.rotate(6 * i + 3)
         p.drawRect(QRectF(-2.1, -66, 4.2, 9))
         p.restore()
-    f = font(23, QFont.Bold)
-    f.setItalic(True)
-    _time(p, now, f, ink.text)
-    _hands(p, now, (_blade(71, 46, 7), ink.text), (_blade(71, 37, 3), RED), ink.halo)
+    _screen(p, now, ink.accent)
+    _hands(p, now, (_blade(71, 46, 7), ink.text), (_blade(71, 41, 3), RED), ink.halo)
 
 
 RIMS = {"rim_drops": drops, "rim_beads": beads, "rim_bare": bare, "rim_rally": rally}
