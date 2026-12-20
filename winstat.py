@@ -5,6 +5,7 @@
 """
 import ctypes as C
 import os
+import re
 import shutil
 import socket
 import struct
@@ -216,24 +217,40 @@ class CardCounters:
                 None if used is None else int(used))
 
 
+def _fixed():
+    """Буквы всех несъёмных дисков."""
+    mask = _k32.GetLogicalDrives()
+    return [chr(65 + i) for i in range(26) if mask >> i & 1
+            and _k32.GetDriveTypeW(C.c_wchar_p(f"{chr(65 + i)}:\\")) == 3]
+
+
+def _source(letter):
+    """Буква диска, папку которого команда SUBST показывает под этой, иначе None."""
+    name = C.create_unicode_buffer(1024)
+    _k32.QueryDosDeviceW(C.c_wchar_p(letter + ":"), name, len(name))
+    found = re.match(r"\\\?\?\\([A-Za-z]):", name.value)
+    return found and found[1].upper()
+
+
 def disks():
-    """[(буква, свободно, всего)] для несъёмных дисков."""
-    out = []
-    for letter in drives():
+    """[(буква, свободно, всего)] для несъёмных дисков без повторов от SUBST."""
+    found = {}
+    for letter in _fixed():
         try:
             u = shutil.disk_usage(f"{letter}:\\")
         except OSError:
             continue
         if u.total:
-            out.append((letter, u.free, u.total))
-    return out
+            found[letter] = u.free, u.total
+    # в папку может быть подключён другой том: тогда ёмкость не совпадёт и это не повтор
+    return [(x, free, total) for x, (free, total) in found.items()
+            if found.get(_source(x), (0, 0))[1] != total]
 
 
 def drives():
-    """Буквы несъёмных дисков. К самим дискам не обращается."""
-    mask = _k32.GetLogicalDrives()
-    return [chr(65 + i) for i in range(26) if mask >> i & 1
-            and _k32.GetDriveTypeW(C.c_wchar_p(f"{chr(65 + i)}:\\")) == 3]
+    """Буквы несъёмных дисков без повторов от SUBST. К самим дискам не обращается."""
+    letters = _fixed()
+    return [x for x in letters if _source(x) not in letters]
 
 
 class _DiskPerformance(C.Structure):
