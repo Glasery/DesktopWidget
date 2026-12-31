@@ -233,6 +233,19 @@ TEXTS = {
     "Не получилось записать новую версию в папку виджета:\n{}\n\n{}":
         ("Не вдалося записати нову версію в папку віджета:\n{}\n\n{}",
          "Could not write the new version to the widget folder:\n{}\n\n{}"),
+    "Windows не разрешает виджету записывать файлы в его папку:\n{}\n\n"
+    "Поэтому он не может обновиться и не запоминает настройки. Закройте виджет, скопируйте его "
+    "целиком в обычную папку, например в «Документы», старую копию удалите и запустите виджет "
+    "с нового места.":
+        ("Windows не дозволяє віджету записувати файли в його папку:\n{}\n\n"
+         "Тому він не може оновитися і не запам’ятовує налаштування. Закрийте віджет, скопіюйте "
+         "його повністю у звичайну папку, наприклад у «Документи», стару копію видаліть і "
+         "запустіть віджет з нового місця.",
+         "Windows does not allow the widget to write to its own folder:\n{}\n\n"
+         "Because of this it cannot update itself or remember your settings. Close the widget, "
+         "copy all of it to an ordinary folder such as Documents, delete the old copy and start "
+         "the widget from the new place."),
+    "Настройки не сохраняются": ("Налаштування не зберігаються", "Settings are not being saved"),
     "Обновление виджета":
         ("Оновлення віджета",
          "Widget update"),

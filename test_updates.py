@@ -92,6 +92,18 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises(updates.Failed):
                     updates.prepare(found, self.home, True)
 
+    def test_folder_without_write_access(self):
+        self.assertEqual(updates.stuck(self.home), "")
+        self.assertEqual(list(self.home.iterdir()), [])
+        with patch.object(Path, "write_bytes", side_effect=OSError(28, "диск полон")):
+            self.assertEqual(updates.stuck(self.home), "")
+        with patch.object(Path, "mkdir", side_effect=PermissionError(13, "отказано")), \
+                patch.object(Path, "write_bytes", side_effect=PermissionError(13, "отказано")), \
+                self.assertRaises(updates.Failed) as caught:
+            self.prepare(True)
+        self.assertIn(str(self.home), str(caught.exception))
+        self.assertNotIn("отказано", str(caught.exception))
+
     def test_damaged_download(self):
         self.old()
         before = self.files()

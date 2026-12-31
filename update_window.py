@@ -115,7 +115,10 @@ class UpdateWindow(QDialog):
             self.view(tr("Новых версий нет. У вас {}.").format(now))
             return
         about = tr("Вышла версия {}, у вас {}.").format(new, now)
-        if self.frozen:
+        why = self.frozen and updates.stuck(self.home)
+        if why:  # говорим сразу, а не после загрузки
+            self.view(about + "\n\n" + why, go="Открыть страницу")
+        elif self.frozen:
             self.release = release
             about += "\n" + tr("Виджет скачает её, проверит и перезапустится. Настройки сохранятся.")
             self.view(about, go="Обновить", shut="Не сейчас", notes=release.notes)

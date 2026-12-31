@@ -2557,8 +2557,11 @@ if __name__ == "__main__":
     pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
     try:  # только после show: по этому файлу прежняя версия узнаёт, что обновление удалось
         PID_FILE.write_text(" ".join(map(str, pids)))
-    except OSError:  # папка только для чтения
-        pass
+    except OSError:
+        why = updates.stuck(HERE)
+        if why:  # show, а не exec: виджет тем временем работает
+            notice = w.ask(tr("Настройки не сохраняются"), why)
+            notice.show()
     if FROZEN:
         threading.Thread(target=updates.clean, args=(HERE,), daemon=True).start()
     code = app.exec()

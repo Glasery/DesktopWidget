@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 from lang import tr
 
-VERSION = 1, 0, 6  # отсюда же её берёт exe.spec
+VERSION = 1, 0, 7  # отсюда же её берёт exe.spec
 REPO = "Glasery/DesktopWidget"
 PAGE = f"https://github.com/{REPO}/releases/latest"
 NAME = "DesktopWidget"
@@ -135,6 +135,22 @@ def latest(stopped=lambda: False):
         raise Failed(tr("GitHub прислал непонятный ответ. Попробуйте позже.")) from None
 
 
+def stuck(home):
+    """Что делать, если Windows не пускает нас в свою же папку (Program Files); иначе ''."""
+    probe = home / f"{NAME}.{os.getpid()}.tmp"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+    except PermissionError:
+        return tr("Windows не разрешает виджету записывать файлы в его папку:\n{}\n\n"
+                  "Поэтому он не может обновиться и не запоминает настройки. Закройте виджет, "
+                  "скопируйте его целиком в обычную папку, например в «Документы», старую копию "
+                  "удалите и запустите виджет с нового места.").format(home)
+    except OSError:  # диск полон или отключён: перенос не поможет
+        pass
+    return ""
+
+
 # --- подготовка ---------------------------------------------------------------
 def single():
     """Виджет собран одним файлом, а не папкой с _internal."""
@@ -199,7 +215,8 @@ def prepare(release, home, one, progress=lambda done: None, stopped=lambda: Fals
             return new
         except (OSError, zipfile.BadZipFile) as e:
             shutil.rmtree(base, ignore_errors=True)
-            raise Failed(tr("Не получилось записать новую версию в папку виджета:\n{}\n\n{}")
+            raise Failed(stuck(home) or
+                         tr("Не получилось записать новую версию в папку виджета:\n{}\n\n{}")
                          .format(home, getattr(e, "strerror", None) or e)) from None
         except (Failed, Stopped):
             shutil.rmtree(base, ignore_errors=True)
