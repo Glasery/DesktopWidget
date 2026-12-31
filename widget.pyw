@@ -173,6 +173,15 @@ user32.SetWinEventHook.argtypes = [W.UINT, W.UINT, W.HMODULE, WINEVENTPROC, W.DW
                                    W.UINT]
 user32.SetWinEventHook.restype = W.HANDLE
 user32.SetWindowPos.argtypes = [W.HWND, W.HWND] + [C.c_int] * 4 + [W.UINT]
+user32.SetWindowRgn.argtypes = [W.HWND, W.HANDLE, W.BOOL]
+user32.GetWindowRgnBox.argtypes = [W.HWND, C.POINTER(W.RECT)]
+user32.SetPropW.argtypes = [W.HWND, W.LPCWSTR, W.HANDLE]
+user32.GetPropW.argtypes = user32.RemovePropW.argtypes = [W.HWND, W.LPCWSTR]
+user32.GetPropW.restype = user32.RemovePropW.restype = W.HANDLE
+gdi32 = C.WinDLL("gdi32")
+gdi32.CreateRectRgn.restype = gdi32.CreateRoundRectRgn.restype = W.HANDLE
+gdi32.CombineRgn.argtypes = [W.HANDLE] * 3 + [C.c_int]
+gdi32.DeleteObject.argtypes = [W.HANDLE]
 kernel32 = C.WinDLL("kernel32", use_last_error=True)
 kernel32.CreateMutexW.restype = W.HANDLE
 kernel32.CreateMutexW.argtypes = [C.c_void_p, W.BOOL, W.LPCWSTR]
@@ -504,11 +513,26 @@ def on_screen(hwnd):
     return not hidden.value and r.right - r.left > 1 and r.bottom - r.top > 1
 
 
+CUT = "DesktopWidgetCut"  # метка на панели задач: вырез в ней наш
+
+
+def mend():
+    """Возвращает панели задач вырезанный участок. Чужой вырез не трогает."""
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    if tray and user32.GetPropW(tray, CUT):
+        user32.SetWindowRgn(tray, None, True)
+        user32.RemovePropW(tray, CUT)
+
+
 class Strip(QWidget):
     """Рамка поверх панели задач, пока шторка сплошная: от кнопки «Пуск» до края шторки.
 
     Окно само следит, чтобы быть выше панели. Делать панель его владельцем нельзя: это связывает
-    ввод двух программ, и зависание одной вешает другую, вместе со всем проводником."""
+    ввод двух программ, и зависание одной вешает другую, вместе со всем проводником.
+
+    Но пока мышь на превью окна, Windows переносит панель в слой выше любых программ. Поэтому
+    закрытый участок ещё и вырезан из самой панели: показывать там нечего."""
+    RADIUS = 8
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -516,6 +540,7 @@ class Strip(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setWindowTitle("DesktopWidgetStrip")
+        self.hole = None  # какой вырез сделан
 
     @staticmethod
     def spot(tray, screen, right):
@@ -556,11 +581,42 @@ class Strip(QWidget):
             self.setGeometry(rect)
         if not self.isVisible():
             self.show()
+            stay_in_peek(int(self.winId()))
         hwnd = int(self.winId())
         if self.isMinimized():
             user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
         if above(tray, hwnd):  # по панели щёлкнули, и она поднялась
             user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
+        self.cut(tray, hwnd, screen)
+
+    def cut(self, tray, hwnd, screen):
+        """Вырезает из панели то, что под рамкой. Проводник может вырез сбросить - повторим."""
+        bar, r = W.RECT(), W.RECT()
+        shaped, ours = user32.GetWindowRgnBox(tray, C.byref(bar)), user32.GetPropW(tray, CUT)
+        if shaped and not ours or user32.IsHungAppWindow(W.HWND(tray)):
+            return  # форму панели уже изменила другая программа, или Проводник завис
+        user32.GetWindowRect(tray, C.byref(bar))
+        user32.GetWindowRect(hwnd, C.byref(r))
+        x, y = bar.left, bar.top
+        hole = tray, r.left - x, r.top - y, r.right - x, r.bottom - y, bar.right - x, bar.bottom - y
+        if shaped and hole == self.hole:
+            return
+        rest = gdi32.CreateRectRgn(0, 0, *hole[5:])
+        # углы как у рамки: снизу скругление уходит за край панели
+        turn = round(2 * self.RADIUS * screen.devicePixelRatio())
+        gone = gdi32.CreateRoundRectRgn(*hole[1:3], hole[3] + 1, hole[4] + turn, turn, turn)
+        gdi32.CombineRgn(rest, rest, gone, 4)  # RGN_DIFF
+        gdi32.DeleteObject(gone)
+        user32.SetPropW(tray, CUT, 1)
+        if user32.SetWindowRgn(tray, rest, True):  # дальше областью владеет Windows
+            self.hole = hole
+        else:
+            gdi32.DeleteObject(rest)
+            user32.RemovePropW(tray, CUT)
+
+    def hide(self):
+        mend()
+        super().hide()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -570,10 +626,10 @@ class Strip(QWidget):
         area = QRectF(self.rect()).adjusted(0, 0, 0, 20)
         p.setPen(Qt.NoPen)
         p.setBrush(SOLID)
-        p.drawRoundedRect(area, 8, 8)
+        p.drawRoundedRect(area, self.RADIUS, self.RADIUS)
         p.setPen(QPen(QColor(255, 255, 255, 50), 1))
         p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(area.adjusted(.5, .5, -.5, 0), 8, 8)
+        p.drawRoundedRect(area.adjusted(.5, .5, -.5, 0), self.RADIUS, self.RADIUS)
 
 
 def ending_session():
@@ -914,7 +970,8 @@ class Widget(QWidget):
                     "top_cpu": 5, "top_memory": 5,
                     "details": [], "unit": None, "graph": "line",
                     "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False,
-                    "front": False, "tray": False, "plots_off": [], "screens": None}
+                    "front": False, "tray": False, "plots_off": [], "screens": None,
+                    "fixed": False}
         self.cfg, self.can_save = settings.load(CONFIG, defaults)
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
@@ -1277,6 +1334,13 @@ class Widget(QWidget):
             return self.pin()
         self.cfg["pos"] = [self.x(), self.y()]
         self.away = None
+        self.save()
+
+    def set_fixed(self, on):
+        """Запрет перетаскивания. Виджет остаётся там, где стоит, и после перезапуска тоже."""
+        self.cfg["fixed"] = on
+        if on and self.away:
+            self.make_home()
         self.save()
 
     def showEvent(self, _):
@@ -1961,7 +2025,7 @@ class Widget(QWidget):
             self.drag_volume(e.position().x(), self.pressed)
             return
         self.press_at, self.moved = e.globalPosition().toPoint(), False
-        if not self.curtain.held():  # под замком виджет не сдвинуть
+        if not self.curtain.held() and not self.cfg["fixed"]:  # под замком виджет не сдвинуть
             self.grip = self.press_at - self.pos()
 
     def mouseMoveEvent(self, e):
@@ -2243,16 +2307,18 @@ class Widget(QWidget):
         if self.curtain.held():
             return  # отсюда можно закрыть виджет вместе со шторкой
         menu = QMenu(self)
-        menu.addAction(tr("Закрепить на месте"), self.pin)
-        menu.addAction(tr("Сделать это место постоянным"),
-                       self.make_home).setEnabled(bool(self.away))
-        menu.addSeparator()
 
         def check(title, on, fn):
             a = menu.addAction(title)
             a.setCheckable(True)
             a.setChecked(on)
             a.triggered.connect(fn)
+
+        menu.addAction(tr("Закрепить на месте"), self.pin).setEnabled(not self.cfg["fixed"])
+        menu.addAction(tr("Сделать это место постоянным"),
+                       self.make_home).setEnabled(bool(self.away))
+        check(tr("Заблокировать перемещение"), self.cfg["fixed"], self.set_fixed)
+        menu.addSeparator()
 
         blocks = StayMenu(tr("Блоки"), menu)
         menu.addMenu(blocks)
@@ -2482,8 +2548,10 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     heal_autostart()
+    mend()  # прошлый раз виджет могли снять вместе с открытой шторкой
     w = Widget()
     app.aboutToQuit.connect(w.sampler.norms.save)
+    app.aboutToQuit.connect(mend)
     w.show()
     # python из .venv - это пара процессов: маленький загрузчик и сам виджет
     pids = [os.getpid()] + ([os.getppid()] if sys.prefix != sys.base_prefix else [])
