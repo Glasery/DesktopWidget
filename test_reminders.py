@@ -142,10 +142,12 @@ class CalendarTests(WidgetTestCase):
 
     def test_menu(self):
         menu = QMenu()
-        plans = self.w.plan_menu(menu, None)
+        plans = self.w.plan_menu(menu, date(2027, 1, 12))
         self.assertEqual([a.text() for a in plans.actions() if a.text()],
-                         ["Добавить…", "5 января: День рождения", "20 января: Врач"])
+                         ["Добавить на любую дату…", "5 января: День рождения", "20 января: Врач"])
         self.w.edit_plan = Mock()
+        plans.actions()[0].trigger()
+        self.w.edit_plan.assert_called_once_with(date(2027, 1, 12))
         plans.actions()[-1].trigger()
         self.assertIs(self.w.edit_plan.call_args[0][1], DOCTOR)
 

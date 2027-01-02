@@ -2340,11 +2340,10 @@ class Widget(QWidget):
                         "изменение пропадёт.")).exec()
 
     def plan_menu(self, menu, day):
-        """day - день под мышью, если меню открыли на календаре."""
+        """day - день под мышью, если меню открыли на календаре: с него окно и начнёт."""
         today = self.data["now"].date()
         plans = QMenu(tr("Напоминания"), menu)
-        plans.addAction(tr("Добавить на {}…").format(self.day_name(day)) if day else
-                        tr("Добавить…"), lambda: self.edit_plan(day or today))
+        plans.addAction(tr("Добавить на любую дату…"), lambda: self.edit_plan(day or today))
         plans.addSeparator()
         for when, plan in reminders.ahead(self.cfg["plans"], today):
             year = "" if when.year == today.year else f" {when.year}"
