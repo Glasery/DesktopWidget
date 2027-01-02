@@ -37,6 +37,7 @@ except ImportError as e:  # у pythonw нет консоли, и ошибка о
                                 tr("Виджет не запустился"), 0x30)
     sys.exit(1)
 
+import reminders
 import screens
 import updates
 import winstat
@@ -162,6 +163,8 @@ user32.FindWindowExW.restype = W.HWND
 user32.FindWindowExW.argtypes = [W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR]
 user32.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 user32.IsWindow.argtypes = [W.HWND]
+user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [W.POINT], W.HWND
+user32.GetAncestor.argtypes, user32.GetAncestor.restype = [W.HWND, W.UINT], W.HWND
 user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 user32.GetWindow.argtypes = [W.HWND, W.UINT]
 user32.GetWindow.restype = user32.GetForegroundWindow.restype = W.HWND
@@ -524,6 +527,25 @@ def mend():
         user32.RemovePropW(tray, CUT)
 
 
+def resting(tray):
+    """Мышь и клавиатуру полминуты не трогали, и превью окон на экране нет."""
+    last = (W.DWORD * 2)(8)  # LASTINPUTINFO: размер и время
+    if not user32.GetLastInputInfo(last) or \
+            (kernel32.GetTickCount() - last[1]) % 2**32 < Strip.REST * 1000:
+        return False
+    at, pid, other, kind = W.POINT(), W.DWORD(), W.DWORD(), C.create_unicode_buffer(64)
+    user32.GetWindowThreadProcessId(W.HWND(tray), C.byref(pid))
+    under = user32.WindowFromPoint(at) if user32.GetCursorPos(C.byref(at)) else None
+    for hwnd in under and user32.GetAncestor(under, 2), user32.GetForegroundWindow():
+        if hwnd:  # панель, превью и меню «Пуск» - Проводника, но стол и папки тоже его
+            user32.GetWindowThreadProcessId(W.HWND(hwnd), C.byref(other))
+            user32.GetClassNameW(hwnd, kind, 64)
+            if other.value == pid.value and \
+                    kind.value not in ("Progman", "WorkerW", "CabinetWClass"):
+                return False
+    return True
+
+
 class Strip(QWidget):
     """Рамка поверх панели задач, пока шторка сплошная: от кнопки «Пуск» до края шторки.
 
@@ -531,8 +553,11 @@ class Strip(QWidget):
     ввод двух программ, и зависание одной вешает другую, вместе со всем проводником.
 
     Но пока мышь на превью окна, Windows переносит панель в слой выше любых программ. Поэтому
-    закрытый участок ещё и вырезан из самой панели: показывать там нечего."""
-    RADIUS = 8
+    закрытый участок ещё и вырезан из самой панели: показывать там нечего.
+
+    Вырез переживает виджет: если Windows снимет его, вернуть панель будет некому. Поэтому без
+    нужды его не держим: пока за компьютером никого нет или виджет просят закрыться."""
+    RADIUS, REST = 8, 30
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -541,6 +566,7 @@ class Strip(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setWindowTitle("DesktopWidgetStrip")
         self.hole = None  # какой вырез сделан
+        self.spare = 0  # до этого времени не вырезать
 
     @staticmethod
     def spot(tray, screen, right):
@@ -587,7 +613,16 @@ class Strip(QWidget):
             user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
         if above(tray, hwnd):  # по панели щёлкнули, и она поднялась
             user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
-        self.cut(tray, hwnd, screen)
+        if time.monotonic() < self.spare or resting(tray):
+            mend()
+            self.hole = None
+        else:  # мышь тронули: до появления превью ещё полсекунды
+            self.cut(tray, hwnd, screen)
+
+    def refused(self):
+        """Замок не дал закрыть окно. Так нас просит и Windows, а через полминуты снимает."""
+        self.spare = time.monotonic() + 60
+        mend()
 
     def cut(self, tray, hwnd, screen):
         """Вырезает из панели то, что под рамкой. Проводник может вырез сбросить - повторим."""
@@ -774,6 +809,7 @@ class Curtain(QWidget):
         if ending_session():
             return
         if self.held():
+            self.strip.refused()
             e.ignore()
         elif self.isVisible():
             self.widget.toggle_curtain()
@@ -971,7 +1007,7 @@ class Widget(QWidget):
                     "details": [], "unit": None, "graph": "line",
                     "meter": "solid", "thickness": 4, "rest": False, "ip": True, "mic": False,
                     "front": False, "tray": False, "plots_off": [], "screens": None,
-                    "fixed": False}
+                    "fixed": False, "plans": []}
         self.cfg, self.can_save = settings.load(CONFIG, defaults)
         for old in "locked", "calendar":  # осталось от прежних версий
             self.cfg.pop(old, None)
@@ -981,6 +1017,7 @@ class Widget(QWidget):
             self.cfg["meter"] = "solid"
         if self.cfg["thickness"] not in dict(THICKNESS):
             self.cfg["thickness"] = 4
+        self.cfg["plans"] = reminders.clean(self.cfg["plans"])
         self.cfg["lang"] = lang.use(self.cfg["lang"])
         self.cfg["clock"] = clocks.known(self.cfg["clock"])
         if self.cfg["graph"] not in dict(graphs.STYLES):
@@ -1026,6 +1063,7 @@ class Widget(QWidget):
         self.seconds.timeout.connect(self.beat)
         self.clock_area = QRect()  # её одну и перерисовываем, когда идут секунды
         self.tray = None
+        self.planner = None  # окно напоминания
         self.updater = self.fresh = None  # окно обновления; папка с готовой новой версией
         self.data = self.collect()
         self.fit()
@@ -1493,12 +1531,14 @@ class Widget(QWidget):
         self.dress()
 
     def save(self):
+        """True, если записали."""
         if not self.can_save:
-            return
+            return False
         try:
             settings.save(CONFIG, self.cfg)
         except OSError:  # папка только для чтения: работаем, просто не запоминаем
-            pass
+            return False
+        return True
 
     # --- рисование ----------------------------------------------------------
     def paintEvent(self, e):
@@ -1687,15 +1727,38 @@ class Widget(QWidget):
         for i, n in enumerate(tr("Пн Вт Ср Чт Пт Сб Вс").split()):
             self.put(p, y, ROW, n, DIM, self.f_text, CENTER, PAD + i * cw, cw)
         y += ROW
-        today = self.data["now"].date()
-        for i, day in enumerate(self.calendar_days()):
+        today, days = self.data["now"].date(), self.calendar_days()
+        # сплошную шторку ставят от чужих глаз, значит и планы показывать нельзя
+        plans = {} if self.curtain.isVisible() and self.cfg["curtain_solid"] else \
+            reminders.on_days(self.cfg["plans"], days[0], days[-1])
+        mark = QColor(ACCENT)
+        mark.setAlpha(60)
+        for i, day in enumerate(days):
             x, yy = PAD + i % 7 * cw, y + i // 7 * ROW
+            spot = QRectF(x + 3, yy, cw - 6, ROW)
             if day == today:
-                self.box(p, QRectF(x + 3, yy, cw - 6, ROW), ACCENT, 4)
+                self.box(p, spot, ACCENT, 4)
+                if day in plans:  # день и так закрашен, поэтому точка в углу
+                    self.box(p, QRectF(spot.right() - 6, yy + 3, 3, 3), ON_ACCENT, 1.5)
+            elif day in plans:
+                self.box(p, spot.adjusted(0, .5, 0, -.5), mark, 4)
+            self.hits.append((QRectF(x, yy, cw, ROW - .01), f"day {day}",
+                              self.plan_tip(day, plans.get(day))))
             color = ON_ACCENT if day == today else FAINT if day.month != month else \
                 ACCENT if i % 7 > 4 else TEXT
             self.put(p, yy, ROW, str(day.day), color, self.f_text, CENTER, x, cw)
         return y + 6 * ROW + self.gap + 3
+
+    @staticmethod
+    def day_name(day):
+        return f"{day.day} {tr(MONTHS_GEN).split()[day.month - 1]}"
+
+    def plan_tip(self, day, texts):
+        if not texts:
+            return ""
+        # размеченный текст подсказка переносит по строкам, обычный - нет
+        lines = [x.replace("&", "&amp;").replace("<", "&lt;") for x in texts]
+        return f"<b>{self.day_name(day)}</b><br>" + "<br>".join(lines)
 
     def draw_cpu(self, p, y):
         d = self.data
@@ -2007,7 +2070,8 @@ class Widget(QWidget):
         return super().event(e)
 
     def set_hover(self, key):
-        if key == "clock" or (key == "curtain" and self.curtain.held()):
+        if key and (key == "clock" or key.startswith("day ") or
+                    key == "curtain" and self.curtain.held()):
             key = None  # ничем не выдаёт, что здесь можно нажать
         if key != self.hover:
             self.hover = key
@@ -2055,8 +2119,11 @@ class Widget(QWidget):
             self.click(key)
 
     def mouseDoubleClickEvent(self, e):
-        """Двойной щелчок по часам запирает и отпирает открытую шторку."""
-        if e.button() != Qt.LeftButton or self.hit(e.position())[0] != "clock":
+        """По часам - запирает и отпирает открытую шторку, по дню календаря - напоминание."""
+        key = self.hit(e.position())[0] or ""
+        if e.button() == Qt.LeftButton and key.startswith("day "):
+            self.edit_plan(date.fromisoformat(key[4:]))
+        elif e.button() != Qt.LeftButton or key != "clock":
             self.mousePressEvent(e)
         elif self.curtain.isVisible():
             self.curtain.toggle_lock()
@@ -2091,6 +2158,8 @@ class Widget(QWidget):
     def click(self, key):
         if key == "clock" or (key in ("curtain", "quit", "theme") and self.curtain.held()):
             return  # у часов есть только двойной щелчок
+        if key.startswith("day "):
+            return  # у дней тоже
         if key in ("prev", "next"):
             self.flip_month(1 if key == "next" else -1)
         elif key in ("plots prev", "plots next"):
@@ -2249,6 +2318,41 @@ class Widget(QWidget):
             self.set_steam(str(Path(path)))
         return bool(path)
 
+    # --- напоминания --------------------------------------------------------
+    def edit_plan(self, day, plan=None):
+        """Окно напоминания: новое на этот день или правка готового."""
+        if self.curtain.held():
+            return
+        if not self.planner:
+            from reminder_window import ReminderWindow
+            self.planner = ReminderWindow(self.change_plan)
+        self.planner.begin(day, plan)
+
+    def change_plan(self, old, new):
+        """Нет old - добавить, нет new - удалить."""
+        plans = [x for x in self.cfg["plans"] if x is not old]
+        self.cfg["plans"] = plans + [new] if new else plans
+        saved = self.save()
+        self.update()
+        if not saved:
+            self.ask(tr("Напоминание не сохранилось"), updates.stuck(HERE) or
+                     tr("Не получилось записать файл настроек. После перезапуска виджета "
+                        "изменение пропадёт.")).exec()
+
+    def plan_menu(self, menu, day):
+        """day - день под мышью, если меню открыли на календаре."""
+        today = self.data["now"].date()
+        plans = QMenu(tr("Напоминания"), menu)
+        plans.addAction(tr("Добавить на {}…").format(self.day_name(day)) if day else
+                        tr("Добавить…"), lambda: self.edit_plan(day or today))
+        plans.addSeparator()
+        for when, plan in reminders.ahead(self.cfg["plans"], today):
+            year = "" if when.year == today.year else f" {when.year}"
+            text = plan["text"] if len(plan["text"]) <= 40 else plan["text"][:39].rstrip() + "…"
+            plans.addAction(f"{self.day_name(when)}{year}: {text}".replace("&", "&&"),
+                            lambda plan=plan: self.edit_plan(today, plan))
+        return plans
+
     def find_update(self):
         if not self.updater:
             from update_window import UpdateWindow
@@ -2271,6 +2375,7 @@ class Widget(QWidget):
         if ending_session():
             return
         if self.curtain.held():
+            self.curtain.strip.refused()
             e.ignore()
             return
         self.curtain.hide()
@@ -2319,6 +2424,10 @@ class Widget(QWidget):
                        self.make_home).setEnabled(bool(self.away))
         check(tr("Заблокировать перемещение"), self.cfg["fixed"], self.set_fixed)
         menu.addSeparator()
+        under = self.hit(QPointF(self.mapFromGlobal(pos)))[0] or ""
+        plans = self.plan_menu(menu, date.fromisoformat(under[4:])
+                               if under.startswith("day ") else None)
+        menu.addMenu(plans).setEnabled(self.shows("calendar"))
 
         blocks = StayMenu(tr("Блоки"), menu)
         menu.addMenu(blocks)
@@ -2338,6 +2447,8 @@ class Widget(QWidget):
             a.setCheckable(True)
             a.setChecked(self.shows(key))
             a.toggled.connect(lambda on, a=a, key=key: self.toggle(a, key, on))
+            if key == "calendar":
+                a.toggled.connect(plans.menuAction().setEnabled)
             if key == "volume":  # микрофон рядом со звуком, от его галочки не зависит
                 row("mic", None, "Громкость микрофона")
         blocks.addSeparator()

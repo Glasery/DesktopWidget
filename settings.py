@@ -17,6 +17,8 @@ def _fits(key, value, default):
     if key == "curtain":  # список - из прежних версий
         return value == "full" or _whole(value) or \
             isinstance(value, list) and bool(value) and all(map(_whole, value))
+    if key == "plans":  # сами напоминания проверит reminders.clean: из-за одного не теряем все
+        return isinstance(value, list)
     if key == "interval":
         return _whole(value) and value in INTERVALS
     if key in ("top_cpu", "top_memory"):

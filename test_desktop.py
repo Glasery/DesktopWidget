@@ -64,11 +64,12 @@ class DesktopTests(unittest.TestCase):
         self.api.SetWindowPos.assert_not_called()
 
     def test_restore_strip_only_when_covering_taskbar(self):
-        strip = Mock()
+        strip = Mock(spare=0)
         strip.winId.return_value = 40
         strip.isVisible.return_value = strip.isMinimized.return_value = True
         strip.sunk.side_effect = [True, False]
-        with patch.dict(self.module, above=lambda high, low: False):
+        with patch.dict(self.module, above=lambda high, low: False,
+                        resting=Mock(return_value=False)):
             cover = self.module["Strip"].cover
             cover(strip, None, 300)
             strip.hide.assert_called_once()

@@ -12,8 +12,10 @@ class CurtainTests(WidgetTestCase):
         self.curtain.toggle_lock()
 
     def test_locked_windows_stay_visible(self):
-        self.assertFalse(self.w.close())
-        self.assertFalse(self.curtain.close())
+        for window in self.w, self.curtain:
+            self.curtain.strip.spare = 0
+            self.assertFalse(window.close())
+            self.assertGreater(self.curtain.strip.spare, 0)  # панель задач вернули целой
         self.assertTrue(self.w.isVisible())
         self.assertTrue(self.curtain.held())
         self.w.leave.assert_not_called()

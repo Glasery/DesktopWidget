@@ -68,6 +68,42 @@ class StripTests(unittest.TestCase):
         self.cut()
         self.assertEqual(self.props, {})
 
+    def idle(self, seconds, under="Progman", front="Chrome"):
+        """Ответ resting: сколько не трогали мышь, что под ней и какое окно активно."""
+        windows = {20: under, 30: front}
+
+        def last(ref):
+            ref[1] = 2**32 - 5000  # счётчик Windows успел перейти через ноль
+            return True
+
+        def owner(hwnd, ref):
+            ref._obj.value = 2 if windows.get(hwnd.value) == "Chrome" else 1
+
+        def kind(hwnd, text, size):
+            text.value = windows[hwnd]
+
+        self.api.GetLastInputInfo.side_effect = last
+        self.api.GetAncestor.return_value, self.api.GetForegroundWindow.return_value = 20, 30
+        self.api.GetWindowThreadProcessId.side_effect = owner
+        self.api.GetClassNameW.side_effect = kind
+        clock = Mock(**{"GetTickCount.return_value": seconds * 1000 - 5000})
+        with patch.dict(self.module, kernel32=clock):
+            return self.module["resting"](10)
+
+    def test_resting(self):
+        self.assertFalse(self.idle(29))
+        self.assertTrue(self.idle(31))
+        self.assertTrue(self.idle(31, "Chrome", "CabinetWClass"))
+        self.assertFalse(self.idle(31, under="TaskListThumbnailWnd"))
+        self.assertFalse(self.idle(31, front="Shell_TrayWnd"))
+
+    def test_refused_close_mends(self):
+        self.cut()
+        self.strip.spare = 0
+        Strip.refused(self.strip)
+        self.assertEqual((self.shape, self.props), (0, {}))
+        self.assertGreater(self.strip.spare, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

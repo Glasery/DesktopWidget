@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 from lang import tr
 
-VERSION = 1, 0, 7  # отсюда же её берёт exe.spec
+VERSION = 1, 0, 8  # отсюда же её берёт exe.spec
 REPO = "Glasery/DesktopWidget"
 PAGE = f"https://github.com/{REPO}/releases/latest"
 NAME = "DesktopWidget"
